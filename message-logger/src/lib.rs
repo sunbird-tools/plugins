@@ -12,6 +12,7 @@ use std::{
    },
 };
 
+use exports::sunbird::plugin::discord_write_handler;
 use sunbird::plugin::{
    discord::{
       Endpoint,
@@ -21,7 +22,10 @@ use sunbird::plugin::{
       Response,
       Route,
    },
-   discord_write::intercept_responses,
+   discord_write::{
+      intercept_requests,
+      intercept_responses,
+   },
    entities::{
       Body,
       Message,
@@ -149,6 +153,14 @@ struct Options {
    )]
    keep_across_restarts: bool,
    #[setting(
+      key = "blockSilent",
+      title = "Block silent deletes",
+      description = "Drop a send that reuses an old message ID as its nonce, keep the original, \
+                     and warn when a silent delete is detected",
+      default = true
+   )]
+   block_silent:         bool,
+   #[setting(
       key = "daysToKeep",
       title = "Days to keep saved history",
       description = "0 keeps it until newer history pushes it out",
@@ -173,9 +185,17 @@ enum Hook {
    RemoveDeleted,
    ClearLogs,
    Fill,
+   Post,
 }
 
 const RED: u32 = 0xFFF23F43;
+const YELLOW: u32 = 0xFFF0B232;
+const DISCORD_EPOCH: u64 = 1_420_070_400_000;
+/// A send nonce is made at send time, so one older than this is an existing
+/// message's id being reused to hide the message behind a placeholder. A
+/// retry after a network failure is the one legitimate case, and 30 seconds
+/// keeps those while catching every target that is not seconds old.
+const NONCE_GRACE_MS: u64 = 30_000;
 const LIMIT: usize = 8192;
 const CHANGES_LIMIT: usize = 50;
 const RESTORE_DELAY_MS: u32 = 300;
@@ -206,6 +226,8 @@ struct Entry {
    #[json(default)]
    changes:     Vec<Change>,
    deleted_at:  Option<u64>,
+   #[json(default)]
+   silent_at:   Option<u64>,
    channel:     Option<u64>,
    guild:       Option<u64>,
    author:      Option<u64>,
@@ -221,6 +243,8 @@ struct SavedRow {
    attachments: Vec<AttachmentData>,
    changes:     Vec<Change>,
    deleted_at:  Option<u64>,
+   #[json(default)]
+   silent_at:   Option<u64>,
    channel:     Option<u64>,
    guild:       Option<u64>,
    author:      Option<u64>,
@@ -235,6 +259,9 @@ thread_local! {
    static INTERCEPTORS: RefCell<Vec<sunbird::plugin::discord::Interceptor>> = const { RefCell::new(Vec::new()) };
    static HISTORY: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static DELETED: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   /// Placeholder messages a silent replace created, which should disappear
+   /// normally rather than being kept as deleted.
+   static PLACEHOLDERS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
    static MENU: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
    static NAMES: RefCell<Names> = RefCell::new(Names::default());
    /// Whether the host draws Discord markup under messages, naming mentions
@@ -517,6 +544,93 @@ fn has_history(entry: &Entry) -> bool {
    entry.deleted_at.is_some() || !entry.changes.is_empty()
 }
 
+/// The nonce a send carries, which SilentDelete sets to the id of the message
+/// it hides. Discord sends it as a string; a native caller may send a number.
+fn request_nonce(body: &Body) -> Option<u64> {
+   let body = body.json()?;
+   let nonce = body.get("nonce")?;
+   nonce
+      .unsigned()
+      .or_else(|| nonce.text().and_then(|text| text.parse().ok()))
+}
+
+fn message_nonce(message: &Message) -> Option<u64> {
+   message.nonce()?.parse().ok()
+}
+
+/// Discord's default SilentDelete replacement: no visible text, only
+/// formatting, sent silently.
+fn placeholder(message: &Message) -> bool {
+   message.flags().contains(MessageFlags::SUPPRESS_NOTIFICATIONS)
+      && message.content().is_some_and(|content| {
+         content
+            .chars()
+            .all(|c| c.is_whitespace() || matches!(c, '*' | '_' | '~' | '`'))
+      })
+}
+
+fn snowflake_at(id: u64) -> Option<u64> {
+   let at = DISCORD_EPOCH.checked_add(id >> 22)?;
+   // A sender's clock can be ahead of this one; a minute of slack still keeps
+   // a random number from looking like a timestamp.
+   (at <= now().saturating_add(60_000)).then_some(at)
+}
+
+/// Whether a nonce is too old to belong to the send carrying it. The known
+/// message check below catches recent targets; this catches a target this
+/// logger never saw, like one sent before it started.
+fn stale_nonce(nonce: u64) -> bool {
+   snowflake_at(nonce).is_some_and(|at| now().saturating_sub(at) > NONCE_GRACE_MS)
+}
+
+/// The message a send is trying to hide, when this logger still has it. An
+/// ordinary send makes a fresh nonce, so one that is an existing message's id
+/// in the same channel is the SilentDelete signal.
+fn silent_original(channel: u64, nonce: u64) -> Option<u64> {
+   STATE.with_borrow(|state| {
+      state
+         .seen
+         .get(&nonce)
+         .filter(|entry| {
+            entry.channel == Some(channel)
+               && entry.message.is_some()
+               && entry.deleted_at.is_none()
+         })
+         .map(|_| nonce)
+   })
+}
+
+/// Marks `id` as hidden by a nonce-reusing send rather than a normal delete,
+/// so its row stays with the original content and a distinct label.
+fn mark_silent(id: u64, channel: Option<u64>) -> bool {
+   let marked = STATE.with_borrow_mut(|state| {
+      let Some(entry) = state.seen.get_mut(&id) else {
+         return false;
+      };
+      if channel.is_some() && entry.channel != channel {
+         return false;
+      }
+      if entry.deleted_at.is_some() || entry.message.is_none() {
+         return false;
+      }
+      let at = now();
+      entry.silent_at = Some(at);
+      entry.deleted_at = Some(at);
+      true
+   });
+   if marked {
+      for decorator in [&HISTORY, &DELETED] {
+         decorator.with_borrow(|decorator| {
+            if let Some(decorator) = decorator.as_ref() {
+               decorator.invalidate(Some(id));
+            }
+         });
+      }
+      save();
+   }
+   marked
+}
+
 fn save() {
    read_account();
    let Some(account) = STATE.with_borrow(|state| state.account) else {
@@ -541,6 +655,7 @@ fn save() {
                attachments: entry.attachments.clone(),
                changes:     entry.changes.clone(),
                deleted_at:  entry.deleted_at,
+               silent_at:   entry.silent_at,
                channel:     entry.channel,
                guild:       entry.guild,
                author:      entry.author,
@@ -652,6 +767,7 @@ fn bind(id: Option<u64>) {
             attachments: row.attachments,
             changes: row.changes,
             deleted_at: row.deleted_at,
+            silent_at: row.silent_at,
             channel: row.channel,
             guild: row.guild,
             author: row.author,
@@ -870,6 +986,7 @@ fn entry_from_json(id: u64, text: &str) -> Option<Entry> {
       attachments,
       changes: Vec::new(),
       deleted_at: None,
+      silent_at: None,
       channel: copy.get("channel_id").and_then(|id| id.unsigned()),
       guild: copy.get("guild_id").and_then(|id| id.unsigned()),
       author: Some(author.get("id")?.unsigned()?),
@@ -954,7 +1071,13 @@ fn unmark_deleted(id: u64) {
       state
          .seen
          .get_mut(&id)
-         .is_some_and(|entry| entry.deleted_at.take().is_some())
+         .is_some_and(|entry| {
+            let was = entry.deleted_at.take().is_some();
+            if was {
+               entry.silent_at = None;
+            }
+            was
+         })
    });
    if !unmarked {
       return;
@@ -1258,7 +1381,11 @@ impl Plugin for MessageLogger {
             suffix: None,
          }),
       });
-      INTERCEPTORS.set(vec![messages_get, delete_confirm]);
+      let message_post = intercept_requests(Hook::Post.into(), &Route {
+         method:   Some(Method::Post),
+         endpoint: Api::Messages.into(),
+      });
+      INTERCEPTORS.set(vec![messages_get, delete_confirm, message_post]);
       HOOKS.set(hooks);
 
       define_settings();
@@ -1274,7 +1401,33 @@ impl Plugin for MessageLogger {
             let Some(message) = payload.message() else {
                return Verdict::Keep;
             };
-            if !ignored(&Options::load(), &message) {
+            let Some(id) = message.id() else {
+               return Verdict::Keep;
+            };
+            if PLACEHOLDERS.with_borrow_mut(|placeholders| placeholders.remove(&id)) {
+               return Verdict::Drop;
+            }
+            let options = Options::load();
+            if options.block_silent
+               && let (Some(channel), Some(nonce)) = (message.channel(), message_nonce(&message))
+               && nonce != id
+            {
+               let known = silent_original(channel, nonce).is_some();
+               if known || (placeholder(&message) && stale_nonce(nonce)) {
+                  if known {
+                     mark_silent(nonce, Some(channel));
+                  }
+                  if PLACEHOLDERS.with_borrow(HashSet::len) > 512 {
+                     PLACEHOLDERS.with_borrow_mut(HashSet::clear);
+                  }
+                  PLACEHOLDERS.with_borrow_mut(|placeholders| {
+                     placeholders.insert(id);
+                  });
+                  toast("Detected a silent delete; the original message is kept");
+                  return Verdict::Drop;
+               }
+            }
+            if !ignored(&options, &message) {
                remember(&message);
             }
             Verdict::Keep
@@ -1412,6 +1565,9 @@ impl Plugin for MessageLogger {
             let Some(id) = payload.id() else {
                return Verdict::Keep;
             };
+            if PLACEHOLDERS.with_borrow_mut(|placeholders| placeholders.remove(&id)) {
+               return Verdict::Drop;
+            }
             if !Options::load().keep_deleted {
                return Verdict::Keep;
             }
@@ -1517,14 +1673,25 @@ impl Plugin for MessageLogger {
          },
          Hook::Deleted => {
             let at = entry.deleted_at?;
+            let silent = entry.silent_at.unwrap_or(at);
             Some(Rendered {
                pieces: vec![Piece {
-                  text:  if HOST_MARKUP.get() {
+                  text:  if entry.silent_at.is_some() {
+                     if HOST_MARKUP.get() {
+                        format!("Silently deleted · <t:{}:t>", silent / 1000)
+                     } else {
+                        format!("Silently deleted · {}", clock(silent))
+                     }
+                  } else if HOST_MARKUP.get() {
                      format!("Deleted · <t:{}:t>", at / 1000)
                   } else {
                      format!("Deleted · {}", clock(at))
                   },
-                  color: Some(RED),
+                  color: Some(if entry.silent_at.is_some() {
+                     YELLOW
+                  } else {
+                     RED
+                  }),
                   icons: Vec::new(),
                }],
                tint:   Some(RED),
@@ -1532,6 +1699,30 @@ impl Plugin for MessageLogger {
          },
          _ => None,
       }
+   }
+
+   fn discord_request(
+      tag: Hook,
+      request: DiscordRequest,
+      body: &Body,
+   ) -> discord_write_handler::RequestVerdict {
+      use discord_write_handler::RequestVerdict;
+      if tag != Hook::Post || !Options::load().block_silent {
+         return RequestVerdict::Keep;
+      }
+      let Some(channel) = request.channel else {
+         return RequestVerdict::Keep;
+      };
+      let Some(nonce) = request_nonce(body) else {
+         return RequestVerdict::Keep;
+      };
+      if silent_original(channel, nonce).is_none() {
+         return RequestVerdict::Keep;
+      }
+      if mark_silent(nonce, Some(channel)) {
+         toast("Blocked a silent delete; the original message is kept");
+      }
+      RequestVerdict::Drop
    }
 
    async fn discord_rewrite_response(
@@ -1554,7 +1745,10 @@ impl Plugin for MessageLogger {
             let options = Options::load();
             let mut refreshed = false;
             for message in body.messages() {
-               if !ignored(&options, &message) {
+               let hidden = message
+                  .id()
+                  .is_some_and(|id| PLACEHOLDERS.with_borrow(|set| set.contains(&id)));
+               if !hidden && !ignored(&options, &message) {
                   refreshed |= remember(&message);
                }
             }
@@ -1568,6 +1762,18 @@ impl Plugin for MessageLogger {
             }) {
                return None;
             }
+            let mut hidden = false;
+            let page = page
+               .into_iter()
+               .filter(|item| {
+                  let placeholder = item
+                     .get("id")
+                     .and_then(|id| id.unsigned())
+                     .is_some_and(|id| PLACEHOLDERS.with_borrow(|set| set.contains(&id)));
+                  hidden |= placeholder;
+                  !placeholder
+               })
+               .collect::<Vec<_>>();
             let channel_id = request.channel.or_else(|| {
                request
                   .path
@@ -1577,7 +1783,7 @@ impl Plugin for MessageLogger {
                   .and_then(|text| text.parse::<u64>().ok())
             })?;
             let kept = deleted_in(channel_id, &page, &query_pairs(&request));
-            if kept.is_empty() {
+            if kept.is_empty() && !hidden {
                return None;
             }
             let mut merged = page;
@@ -2046,6 +2252,19 @@ fn define_settings() {
          ),
          kind:        Kind::Switch(SwitchSpec {
             default: false,
+            holds:   None,
+         }),
+      },
+      Spec {
+         key:         "blockSilent".to_owned(),
+         title:       "Block silent deletes".to_owned(),
+         description: Some(
+            "Drop a send that reuses an old message ID as its nonce, keep the original, and warn \
+             when a silent delete is detected"
+               .to_owned(),
+         ),
+         kind:        Kind::Switch(SwitchSpec {
+            default: true,
             holds:   None,
          }),
       },
