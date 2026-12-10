@@ -12,6 +12,10 @@ use std::{
          Ordering,
       },
    },
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 use crate::shader::Uniforms;
@@ -71,8 +75,19 @@ static ANY_BLURRED: AtomicBool = AtomicBool::new(false);
 /// Bytes of a renderer searched for its window handle.
 const RENDERER_SCAN: usize = 0x1000;
 
-/// Renderers and the window found in them (0 when none was).
-static WINDOWS: Mutex<Vec<(usize, isize)>> = Mutex::new(Vec::new());
+/// How long a renderer whose search found no single window keeps that
+/// result before it is searched again, as its window may not be stored yet.
+const RESCAN: Duration = Duration::from_secs(1);
+
+/// A renderer and the `Zed::Window` handles found in it.
+struct Scan {
+   renderer: usize,
+   windows:  Vec<isize>,
+   at:       Instant,
+}
+
+/// Renderers searched recently.
+static WINDOWS: Mutex<Vec<Scan>> = Mutex::new(Vec::new());
 
 fn ours(hwnd: isize) -> bool {
    let mut pid = 0;
@@ -98,15 +113,18 @@ fn gpui_window(hwnd: isize) -> bool {
       .is_some_and(|name| String::from_utf16_lossy(name) == "Zed::Window")
 }
 
-/// The `Zed::Window` handle stored in GPUI's renderer, which keeps it for
-/// its swap chain. Searched once per renderer, through copies of its memory,
-/// and only kept when no other window's handle is there too.
-fn window_of(renderer: usize) -> Option<isize> {
+/// The `Zed::Window` handles stored in GPUI's renderer, which keeps its
+/// window's for its swap chain, searched through copies of its memory. A
+/// single handle is kept for good; anything else is searched again after
+/// [`RESCAN`].
+fn windows_in(renderer: usize) -> Vec<isize> {
    let mut known = WINDOWS.lock().unwrap_or_else(PoisonError::into_inner);
-   if let Some(&(_, hwnd)) = known.iter().find(|(r, _)| *r == renderer)
-      && (hwnd == 0 || gpui_window(hwnd))
+   let before = known.iter().position(|scan| scan.renderer == renderer);
+   if let Some(scan) = before.and_then(|at| known.get(at))
+      && scan.windows.iter().all(|&hwnd| gpui_window(hwnd))
+      && (scan.windows.len() == 1 || scan.at.elapsed() < RESCAN)
    {
-      return (hwnd != 0).then_some(hwnd);
+      return scan.windows.clone();
    }
    let mut windows = crate::read_memory(renderer, RENDERER_SCAN)
       .unwrap_or_default()
@@ -120,27 +138,37 @@ fn window_of(renderer: usize) -> Option<isize> {
       .collect::<Vec<_>>();
    windows.sort_unstable();
    windows.dedup();
-   let found = match windows.as_slice() {
-      [hwnd] => Some(*hwnd),
-      _ => None,
-   };
-   known.retain(|(r, _)| *r != renderer);
+   let changed = before
+      .map(|at| known.remove(at))
+      .is_none_or(|scan| scan.windows != windows);
    if known.len() >= 16 {
       known.remove(0);
    }
-   known.push((renderer, found.unwrap_or(0)));
+   known.push(Scan {
+      renderer,
+      windows: windows.clone(),
+      at: Instant::now(),
+   });
    drop(known);
-   if found.is_none() {
+   if changed && windows.len() != 1 {
       info!(
          "theme shader: {} window handles in renderer {renderer:#x}, using the focused window",
          windows.len()
       );
    }
-   found
+   windows
 }
 
-/// Whether `hwnd` is a popup such as a menu or a tooltip, which GPUI makes a
-/// tool window.
+/// The one `Zed::Window` `renderer` draws, when its memory names only one.
+fn window_of(renderer: usize) -> Option<isize> {
+   match windows_in(renderer).as_slice() {
+      [hwnd] => Some(*hwnd),
+      _ => None,
+   }
+}
+
+/// Whether `hwnd` is a popup such as a menu or a tooltip, or a window of the
+/// in-game overlay, all of which GPUI makes tool windows.
 fn is_popup(hwnd: isize) -> bool {
    const GWL_EXSTYLE: i32 = -20;
    const WS_EX_TOOLWINDOW: isize = 0x80;
@@ -149,9 +177,12 @@ fn is_popup(hwnd: isize) -> bool {
 }
 
 /// Whether `renderer` draws a window a background goes behind, rather than
-/// a popup.
+/// a popup or the in-game overlay. Only a renderer tied to one of Discord's
+/// own windows takes it: the overlay's surfaces, drawn over a game, can't
+/// be told apart from a window by their size, and a background there hides
+/// the game.
 pub fn takes_background(renderer: usize) -> bool {
-   window_of(renderer).is_none_or(|hwnd| !is_popup(hwnd))
+   windows_in(renderer).iter().any(|&hwnd| !is_popup(hwnd))
 }
 
 /// Blurs what shows behind `renderer`'s window where the background shader is
