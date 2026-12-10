@@ -50,10 +50,19 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component clippy --target ${{ matrix.target }}
       - name: Find native plugin workspaces
         id: native
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
+          set -euo pipefail
           workspaces=""
           for manifest in */native/Cargo.toml; do
             [ -f "$manifest" ] || continue
+            # A plugin without a target list builds across the whole native matrix.
+            targets=$(cargo +stable metadata --locked --no-deps --format-version 1 --manifest-path "$manifest" |
+              jq -c '.packages[0].metadata.sunbird["native-targets"]')
+            if [ "$targets" != null ] && ! jq -e --arg target "$TARGET" 'index($target) != null' <<< "$targets" >/dev/null; then
+              continue
+            fi
             workspaces+="${manifest%/Cargo.toml}"$'\n'
           done
           {
@@ -74,11 +83,11 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
           EXT: ${{ matrix.ext }}
           RELEASE_RUSTFLAGS: ${{ matrix.rustflags }}
+          WORKSPACES: ${{ steps.native.outputs.workspaces }}
         run: |
           set -euo pipefail
-          for manifest in */native/Cargo.toml; do
-            [ -f "$manifest" ] || continue
-            dir="${manifest%/Cargo.toml}"
+          while IFS= read -r dir; do
+            [ -n "$dir" ] || continue
             plugin="${dir%/native}"
             (
               cd "$dir"
@@ -94,7 +103,7 @@ jobs:
               mkdir -p "$RUNNER_TEMP/native/$plugin"
               cp "${libs[0]}" "$RUNNER_TEMP/native/$plugin/$PLATFORM.$EXT"
             )
-          done
+          done <<< "$WORKSPACES"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.native.outputs.workspaces != ''
         with:
