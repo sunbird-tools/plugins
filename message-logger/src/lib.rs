@@ -377,6 +377,16 @@ fn ignored(options: &Options, message: &Message) -> bool {
       )
 }
 
+/// Whether a message that came in is left unremembered. A delete names only
+/// the message, its channel and its server, so `mark_deleted` tells a bot's or
+/// an ignored user's message by the entry kept for it. Without one it would
+/// take the message for a row Phoenix drew from its store, and desktop keeps
+/// those when the store has no copy to name the author.
+fn unkept(options: &Options, message: &Message) -> bool {
+   message.flags().contains(MessageFlags::EPHEMERAL)
+      || excluded(options, None, message.channel(), message.guild(), None)
+}
+
 /// Whether `ignoreSelf` skips `author`'s message. Until the account is known
 /// it skips every message rather than guess.
 fn own(options: &Options, author: Option<u64>, account: Option<u64>) -> bool {
@@ -1277,7 +1287,7 @@ impl Plugin for MessageLogger {
             let Some(message) = payload.message() else {
                return Verdict::Keep;
             };
-            if !ignored(&Options::load(), &message) {
+            if !unkept(&Options::load(), &message) {
                remember(&message);
             }
             Verdict::Keep
@@ -1297,6 +1307,10 @@ impl Plugin for MessageLogger {
             };
             let options = Options::load();
             if ignored(&options, &message) {
+               // No history, but the copy `mark_deleted` knows it by stays current.
+               if !unkept(&options, &message) {
+                  remember(&message);
+               }
                return Verdict::Keep;
             }
             let author = message.author().and_then(|author| author.id());
@@ -1557,7 +1571,7 @@ impl Plugin for MessageLogger {
             let options = Options::load();
             let mut refreshed = false;
             for message in body.messages() {
-               if !ignored(&options, &message) {
+               if !unkept(&options, &message) {
                   refreshed |= remember(&message);
                }
             }
