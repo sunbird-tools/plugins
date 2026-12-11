@@ -24,8 +24,24 @@ plugin-pack */ --out dist
 
 `plugin-pack` builds every plugin into `dist/<name>.wasm`, the component Sunbird loads. Install one in Sunbird through Plugins, Install from file.
 
-## Releasing
+## Publishing
 
-Push a `v*` tag. CI builds every plugin and attaches the `.wasm` files plus an `external.json` with each one's URL and sha256. Copy those entries into sunbird's `web/external.json` and send that change for review; the next site deploy ships the new versions to every client.
+Each plugin has its own numeric x.y.z version in its SDK manifest. Bump it with every
+plugin change. CI compares it with the signed registry and packs changed plugins
+independently. Shared build inputs rebuild all plugins, but only higher versions publish.
+A pull request never publishes. A successful main build appends immutable files on the
+registry branch and replaces the signed index in the same commit. Concurrent publishers
+retry against the latest signed snapshot. To undo a broken release, publish a fixed
+build with a higher version.
 
-Bump the SDK by changing `rev` in `Cargo.toml` and running `cargo update -p sunbird-sdk`.
+The public index is at https://sunbird-plugin-registry.mantikafasi.workers.dev/index.json.
+Each entry resolves to /<name>/<version>/plugin.wasm and manifest.json. The index signature
+covers the UTF-8 payload string exactly. Clients pin the Ed25519 public key from
+registry/public-key.hex and verify the SHA-256 of each download. Only the publish step
+receives the Actions signing secret. A key change requires updating the site and runtime.
+
+Run node --test registry/test.mjs for the publisher checks. Deploy registry/worker.mjs
+with Wrangler as sunbird-plugin-registry. The intended route is plugins.sunbird.tools/*.
+Changing a plugin needs no Worker deploy.
+
+Bump the SDK by changing rev in Cargo.toml and running cargo update -p sunbird-sdk.
