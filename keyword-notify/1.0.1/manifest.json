@@ -1,0 +1,9 @@
+{
+  "description": "Notifies you when someone says one of your keywords or regexes in the servers you pick",
+  "version": "1.0.1",
+  "author": "faukah, amaanq",
+  "name": "keyword-notify",
+  "format": "wasm",
+  "sha256": "c193d37b91a917c00cc9f910cbb408ca28c27e81cb877a4dd119717550c75608",
+  "crc32": 942562378
+}

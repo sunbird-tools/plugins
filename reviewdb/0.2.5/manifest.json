@@ -1,0 +1,9 @@
+{
+  "description": "Adds a ReviewDB tab to user profiles",
+  "version": "0.2.5",
+  "author": "mantikafasi",
+  "name": "reviewdb",
+  "format": "wasm",
+  "sha256": "c9feb42928a1ce39c79b84ee769e17855b593d97f6661a7e555e2abd73f8eaf3",
+  "crc32": 828025724
+}

@@ -1,0 +1,9 @@
+{
+  "description": "Shows someone's roles and permissions on a server and in a channel",
+  "version": "1.0.2",
+  "author": "yuax",
+  "name": "permissions-viewer",
+  "format": "wasm",
+  "sha256": "f1569589f7f9fc1d5c766d7b5278474a4b2bff0d6299ec35bff917e48131472b",
+  "crc32": 1590557169
+}
