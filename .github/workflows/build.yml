@@ -46,8 +46,6 @@ jobs:
           rev=$(grep -oP '^sunbird-sdk\s*=.*rev = "\K[a-f0-9]{40}' Cargo.toml)
           gh api "repos/sunbird-tools/sunbird/commits/$rev" --jq '{sha, commit: {committer: {date: .commit.committer.date}}}' > sdk.json
       - id: sync
-        env:
-          REGISTRY_SIGNING_KEY: ${{ secrets.REGISTRY_SIGNING_KEY }}
         run: |
           set -euo pipefail
           git -C published config user.name 'github-actions[bot]'
@@ -86,5 +84,3 @@ jobs:
       plugin: ${{ matrix.plugin.name }}
       native: ${{ matrix.plugin.native }}
       own: ${{ matrix.plugin.own }}
-    secrets:
-      signing_key: ${{ secrets.REGISTRY_SIGNING_KEY }}

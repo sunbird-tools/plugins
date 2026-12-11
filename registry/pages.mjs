@@ -1,19 +1,18 @@
-import { createHash, createPublicKey } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { deepStrictEqual } from 'node:assert/strict';
-import { readIndex } from './publish.mjs';
+import { readSnapshot } from './publish.mjs';
 
 const [source, output] = process.argv.slice(2);
-const pub = readFileSync(new URL('public-key.hex', import.meta.url), 'utf8').trim();
-const key = createPublicKey({
-  key: Buffer.from('302a300506032b6570032100' + pub, 'hex'), type: 'spki', format: 'der',
-});
 const index = join(source, 'index.json');
-const releases = readIndex(index, key);
-if (!releases.length) throw Error('Empty signed index');
+const snapshot = readSnapshot(index);
+if (!/^\d{4}\.\d\d\.\d\d\.\d{4}$/.test(snapshot['min-sunbird']))
+  throw Error('Missing or invalid SDK minimum');
+const releases = snapshot.plugins;
+if (!releases.length) throw Error('Empty index');
 
-// Only files named by the signed snapshot belong in the public artifact.
+// Only files named by the snapshot belong in the public artifact.
 for (const entry of releases) {
   const { name, version, sha256, native = {} } = entry;
   if (!/^[a-z][a-z0-9-]{0,63}$/.test(name) || !/^\d+\.\d+\.\d+$/.test(version))

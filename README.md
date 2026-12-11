@@ -27,19 +27,18 @@ plugin-pack */ --out dist
 ## Publishing
 
 Each plugin has its own numeric x.y.z version in its SDK manifest. Bump it with every
-plugin change. CI compares it with the signed registry and packs changed plugins
+plugin change. CI compares it with the registry and packs changed plugins
 independently. Shared build inputs rebuild all plugins, but only higher versions publish.
 A pull request never publishes. A successful main build appends immutable files on the
-registry branch and replaces the signed index in the same commit. Concurrent publishers
-retry against the latest signed snapshot. To undo a broken release, publish a fixed
+registry branch and replaces the index in the same commit. Concurrent publishers
+retry against the latest snapshot. To undo a broken release, publish a fixed
 build with a higher version.
 
-GitHub Pages serves the [signed index](https://plugins.sunbird.tools/index.json).
+GitHub Pages serves the [index](https://plugins.sunbird.tools/index.json).
 Resolve each `<name>/<version>/plugin.wasm` and `manifest.json` relative to the index.
-The signature covers the UTF-8 payload string exactly. Clients pin the Ed25519 public
-key from `registry/public-key.hex` and verify the SHA-256 of each download. Only the
-publish step receives the Actions signing secret. A key change requires updating the
-site and runtime.
+The index is plain JSON over HTTPS. The site and runtime verify each file against
+the SHA-256 in the index. Publishing access to the registry is trusted to supply
+both the files and their hashes.
 
 Each successful registry push dispatches the Pages workflow. It checks out the latest
 snapshot, verifies every file and deploys it independently of Sunbird releases.
@@ -48,7 +47,7 @@ Run `node --test registry/test.mjs` for the publisher checks and
 `node registry/pages.mjs <registry-checkout> <empty-output-directory>` to check a snapshot.
 
 The registry-wide minimum Sunbird build follows the SDK revision pinned in
-`Cargo.toml`. CI signs its UTC commit time as `min-sunbird` in the index. A plugin
+`Cargo.toml`. CI records its UTC commit time as `min-sunbird` in the index. A plugin
 can require a later build. Changing the pin affects every listed plugin without
 changing published files. New plugins using the current API can share the existing pin.
 To bump it, update `rev` and run `cargo update -p sunbird-sdk`.

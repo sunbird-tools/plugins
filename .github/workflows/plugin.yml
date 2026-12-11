@@ -11,9 +11,6 @@ on:
       own:
         required: true
         type: boolean
-    secrets:
-      signing_key:
-        required: false
 permissions:
   contents: read
 env:
@@ -204,9 +201,8 @@ jobs:
         with:
           ref: registry
           path: published
-      - name: Publish a signed snapshot, retrying concurrent updates
+      - name: Publish a snapshot, retrying concurrent updates
         env:
-          REGISTRY_SIGNING_KEY: ${{ secrets.signing_key }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           set -euo pipefail
@@ -223,7 +219,7 @@ jobs:
             sleep "$attempt"
           done
           exit 1
-      - name: Deploy the current signed registry
+      - name: Deploy the current registry
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh api --method POST "repos/$GITHUB_REPOSITORY/dispatches" -f event_type=publish-registry
