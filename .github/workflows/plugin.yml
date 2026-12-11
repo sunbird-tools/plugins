@@ -165,7 +165,7 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          base="https://sunbird-tools.github.io/plugins/$PLUGIN/$VERSION"
+          base="https://plugins.sunbird.tools/$PLUGIN/$VERSION"
           for file in native-dist/*/*; do
             [ -f "$file" ] || continue
             plugin="$(basename "$(dirname "$file")")"

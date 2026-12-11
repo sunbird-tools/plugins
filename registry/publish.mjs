@@ -42,18 +42,43 @@ export function manifest(bytes, depth = 0) {
   }
 }
 
-export function readIndex(file, publicKey) {
+export function readSnapshot(file, publicKey) {
   const { payload, signature } = JSON.parse(readFileSync(file, 'utf8'));
   if (!verify(null, Buffer.from(payload), publicKey, Buffer.from(signature, 'hex')))
     throw Error('Invalid registry signature');
   const data = JSON.parse(payload);
   if (data.schema !== 1 || !Array.isArray(data.plugins)) throw Error('Unsupported registry');
-  return data.plugins;
+  return data;
+}
+
+export function readIndex(file, publicKey) {
+  return readSnapshot(file, publicKey).plugins;
+}
+
+function writeIndex(file, snapshot, key) {
+  const payload = JSON.stringify(snapshot);
+  const signature = sign(null, Buffer.from(payload), key).toString('hex');
+  const body = JSON.stringify({payload, signature}) + '\n';
+  if (Buffer.byteLength(body) > 1024 * 1024) throw Error('Registry exceeds client limit');
+  writeFileSync(file, body);
+}
+
+export function syncMinimum(index, key, sdk) {
+  const data = readSnapshot(index, createPublicKey(key));
+  const stamp = sdk.commit.committer.date;
+  if (!/^[a-f0-9]{40}$/.test(sdk.sha) || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(stamp))
+    throw Error('Invalid SDK commit');
+  // Match the UTC minute used by Sunbird build.rs, without the git suffix.
+  const minimum = stamp.slice(0, 16).replaceAll('-', '.').replace('T', '.').replace(':', '');
+  if (data['min-sunbird'] === minimum && data.sdk === sdk.sha) return;
+  writeIndex(index, { ...data, 'min-sunbird': minimum, sdk: sdk.sha }, key);
 }
 
 export function publish(input, output, key, bootstrap = false) {
   const index = join(output, 'index.json');
-  const plugins = bootstrap && !existsSync(index) ? [] : readIndex(index, createPublicKey(key));
+  const snapshot = bootstrap && !existsSync(index)
+    ? {schema: 1, plugins: []} : readSnapshot(index, createPublicKey(key));
+  const { plugins } = snapshot;
   const files = readdirSync(input);
   const components = files.filter(f => f.endsWith('.wasm'));
   if (!components.length || (!bootstrap && components.length !== 1)) throw Error('Expected one plugin');
@@ -83,15 +108,18 @@ export function publish(input, output, key, bootstrap = false) {
     plugins.unshift(entry);
   }
   plugins.sort((a,b) => a.name.localeCompare(b.name) || compare(b.version, a.version));
-  const payload = JSON.stringify({ schema: 1, plugins });
-  const signature = sign(null, Buffer.from(payload), key).toString('hex');
-  const body = JSON.stringify({payload, signature}) + '\n';
-  if (Buffer.byteLength(body) > 1024 * 1024) throw Error('Registry exceeds client limit');
-  writeFileSync(index, body);
+  writeIndex(index, snapshot, key);
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   const key = createPrivateKey({key: Buffer.from(process.env.REGISTRY_SIGNING_KEY, 'base64'),
     type: 'pkcs8', format: 'der'});
-  publish(process.argv[2], process.argv[3], key);
+  if (process.argv[2] === '--minimum') {
+    const sdk = JSON.parse(readFileSync(process.argv[4], 'utf8'));
+    const pin = readFileSync('Cargo.toml', 'utf8').match(/^sunbird-sdk\s*=.*rev = "([a-f0-9]{40})"/m)?.[1];
+    if (!pin || pin !== sdk.sha) throw Error('SDK revision mismatch');
+    syncMinimum(process.argv[3], key, sdk);
+  } else {
+    publish(process.argv[2], process.argv[3], key);
+  }
 }

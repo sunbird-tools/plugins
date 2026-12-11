@@ -24,9 +24,57 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: node registry/plan.mjs
 
-  plugin:
+  minimum:
     needs: plan
-    if: needs.plan.outputs.plugins != '[]'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: registry
+          path: published
+      - name: Resolve the pinned SDK commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rev=$(grep -oP '^sunbird-sdk\s*=.*rev = "\K[a-f0-9]{40}' Cargo.toml)
+          gh api "repos/sunbird-tools/sunbird/commits/$rev" --jq '{sha, commit: {committer: {date: .commit.committer.date}}}' > sdk.json
+      - id: sync
+        env:
+          REGISTRY_SIGNING_KEY: ${{ secrets.REGISTRY_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          git -C published config user.name 'github-actions[bot]'
+          git -C published config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          for attempt in {1..12}; do
+            git -C published fetch origin registry
+            git -C published switch --detach FETCH_HEAD
+            node registry/publish.mjs --minimum published/index.json sdk.json
+            if git -C published diff --quiet -- index.json; then exit 0; fi
+            git -C published commit -m 'registry: follow the pinned SDK build' -- index.json
+            if git -C published push origin HEAD:refs/heads/registry; then
+              echo 'changed=true' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep "$attempt"
+          done
+          exit 1
+      - if: steps.sync.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method POST "repos/$GITHUB_REPOSITORY/dispatches" -f event_type=publish-registry
+
+  plugin:
+    needs: [plan, minimum]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.plugins != '[]' &&
+      (needs.minimum.result == 'success' || needs.minimum.result == 'skipped')
     strategy:
       fail-fast: false
       matrix:

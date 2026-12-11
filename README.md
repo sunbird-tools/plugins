@@ -34,7 +34,7 @@ registry branch and replaces the signed index in the same commit. Concurrent pub
 retry against the latest signed snapshot. To undo a broken release, publish a fixed
 build with a higher version.
 
-GitHub Pages serves the [signed index](https://sunbird-tools.github.io/plugins/index.json).
+GitHub Pages serves the [signed index](https://plugins.sunbird.tools/index.json).
 Resolve each `<name>/<version>/plugin.wasm` and `manifest.json` relative to the index.
 The signature covers the UTF-8 payload string exactly. Clients pin the Ed25519 public
 key from `registry/public-key.hex` and verify the SHA-256 of each download. Only the
@@ -47,4 +47,8 @@ Use `gh workflow run pages.yml` to redeploy without rebuilding plugins.
 Run `node --test registry/test.mjs` for the publisher checks and
 `node registry/pages.mjs <registry-checkout> <empty-output-directory>` to check a snapshot.
 
-Bump the SDK by changing rev in Cargo.toml and running cargo update -p sunbird-sdk.
+The registry-wide minimum Sunbird build follows the SDK revision pinned in
+`Cargo.toml`. CI signs its UTC commit time as `min-sunbird` in the index. A plugin
+can require a later build. Changing the pin affects every listed plugin without
+changing published files. New plugins using the current API can share the existing pin.
+To bump it, update `rev` and run `cargo update -p sunbird-sdk`.
