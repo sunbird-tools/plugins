@@ -34,14 +34,17 @@ registry branch and replaces the signed index in the same commit. Concurrent pub
 retry against the latest signed snapshot. To undo a broken release, publish a fixed
 build with a higher version.
 
-The public index is at https://sunbird-plugin-registry.mantikafasi.workers.dev/index.json.
-Each entry resolves to /<name>/<version>/plugin.wasm and manifest.json. The index signature
-covers the UTF-8 payload string exactly. Clients pin the Ed25519 public key from
-registry/public-key.hex and verify the SHA-256 of each download. Only the publish step
-receives the Actions signing secret. A key change requires updating the site and runtime.
+GitHub Pages serves the [signed index](https://sunbird-tools.github.io/plugins/index.json).
+Resolve each `<name>/<version>/plugin.wasm` and `manifest.json` relative to the index.
+The signature covers the UTF-8 payload string exactly. Clients pin the Ed25519 public
+key from `registry/public-key.hex` and verify the SHA-256 of each download. Only the
+publish step receives the Actions signing secret. A key change requires updating the
+site and runtime.
 
-Run node --test registry/test.mjs for the publisher checks. Deploy registry/worker.mjs
-with Wrangler as sunbird-plugin-registry. The intended route is plugins.sunbird.tools/*.
-Changing a plugin needs no Worker deploy.
+Each successful registry push dispatches the Pages workflow. It checks out the latest
+snapshot, verifies every file and deploys it independently of Sunbird releases.
+Use `gh workflow run pages.yml` to redeploy without rebuilding plugins.
+Run `node --test registry/test.mjs` for the publisher checks and
+`node registry/pages.mjs <registry-checkout> <empty-output-directory>` to check a snapshot.
 
 Bump the SDK by changing rev in Cargo.toml and running cargo update -p sunbird-sdk.

@@ -165,7 +165,7 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          base="https://sunbird-plugin-registry.mantikafasi.workers.dev/$PLUGIN/$VERSION"
+          base="https://sunbird-tools.github.io/plugins/$PLUGIN/$VERSION"
           for file in native-dist/*/*; do
             [ -f "$file" ] || continue
             plugin="$(basename "$(dirname "$file")")"
@@ -223,3 +223,7 @@ jobs:
             sleep "$attempt"
           done
           exit 1
+      - name: Deploy the current signed registry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method POST "repos/$GITHUB_REPOSITORY/dispatches" -f event_type=publish-registry
