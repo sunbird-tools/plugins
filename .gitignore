@@ -1,3 +1,6 @@
 /target
 /dist
 /shader-background/native/target
+/mention-avatars/native/target
+/role-color-everywhere/native/target
+/show-all-message-buttons/native/target
