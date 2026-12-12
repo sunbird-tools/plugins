@@ -23,9 +23,11 @@ use sunbird::plugin::{
    },
    host::{
       current_user,
+      now,
       running_on,
    },
    json::Value as Json,
+   storage,
    ui::{
       Piece,
       Rendered,
@@ -257,6 +259,8 @@ fn asset(platform: Platform, status: Status) -> String {
 struct Presence {
    status:    Option<Status>,
    platforms: HashMap<Platform, Status>,
+   /// When the devices were last measured, so a restart can tell stale from recent.
+   at:        u64,
 }
 
 impl Presence {
@@ -302,6 +306,8 @@ struct State {
    self_id:   Option<u64>,
    members:   Option<sunbird::plugin::ui::Decorator>,
    headers:   Option<sunbird::plugin::ui::Decorator>,
+   /// When the stored presences were last written.
+   saved:     u64,
 }
 
 thread_local! {
@@ -345,6 +351,125 @@ fn set_presence(user_id: u64, presence: Option<Presence>) {
          }
       }
    });
+   flush();
+}
+
+const STORE: &str = "presences";
+const STALE: u64 = 30 * 60 * 1000;
+const WRITE_EVERY: u64 = 5_000;
+const KEEP: usize = 5_000;
+
+// Presence is ephemeral: no route returns it and nothing stores it, so a restart draws
+// nothing until the gateway mentions each member again. The last measurement is kept on
+// disk so a first paint can show devices the client has not re-announced yet.
+fn flush() {
+   let stored = STATE.with_borrow_mut(|state| {
+      let at = now();
+      if at.saturating_sub(state.saved) < WRITE_EVERY {
+         return None;
+      }
+      state.saved = at;
+      let mut recent: Vec<(&u64, &Presence)> = state
+         .presences
+         .iter()
+         .filter(|(_, presence)| at.saturating_sub(presence.at) < STALE)
+         .collect();
+      recent.sort_by_key(|(_, presence)| std::cmp::Reverse(presence.at));
+      recent.truncate(KEEP);
+      let mut stored = String::from('{');
+      let mut wrote = false;
+      for (id, presence) in recent {
+         let Some(status) = presence.status else {
+            continue;
+         };
+         if wrote {
+            stored.push(',');
+         }
+         wrote = true;
+         stored.push_str(&format!(
+            "\"{id}\":{{\"at\":{},\"status\":\"{}\",\"platforms\":{{",
+            presence.at,
+            status_name(status)
+         ));
+         let mut wrote_platform = false;
+         for platform in Platform::ALL {
+            let Some(device) = presence.platforms.get(&platform) else {
+               continue;
+            };
+            if wrote_platform {
+               stored.push(',');
+            }
+            wrote_platform = true;
+            stored.push_str(&format!(
+               "\"{}\":\"{}\"",
+               platform_name(platform),
+               status_name(*device)
+            ));
+         }
+         stored.push_str("}}");
+      }
+      stored.push('}');
+      Some(stored)
+   });
+   if let Some(stored) = stored {
+      let _ = storage::set(STORE, &stored);
+   }
+}
+
+fn restore() {
+   let Some(stored) = storage::get(STORE) else {
+      return;
+   };
+   let Some(parsed) = Json::parse(&stored) else {
+      return;
+   };
+   let at = now();
+   STATE.with_borrow_mut(|state| {
+      for (id, value) in parsed.entries() {
+         let Ok(id) = id.parse::<u64>() else {
+            continue;
+         };
+         let Some(seen) = value.get("at").and_then(|stamp| stamp.unsigned()) else {
+            continue;
+         };
+         if at.saturating_sub(seen) >= STALE {
+            continue;
+         }
+         let status = value
+            .get("status")
+            .and_then(|status| status.text())
+            .and_then(|status| Status::from_str(&status));
+         let Some(status) = status else {
+            continue;
+         };
+         let mut platforms = HashMap::new();
+         if let Some(devices) = value.get("platforms") {
+            for (device, status) in devices.entries() {
+               let Some(platform) = Platform::from_str(&device) else {
+                  continue;
+               };
+               let Some(text) = status.text() else {
+                  continue;
+               };
+               let Some(status) = Status::from_str(&text) else {
+                  continue;
+               };
+               platforms.insert(platform, status);
+            }
+         }
+         if platforms.is_empty() {
+            continue;
+         }
+         state.presences.insert(
+            id,
+            Presence {
+               status: Some(status),
+               platforms,
+               at: seen,
+            },
+         );
+      }
+   });
 }
 
 fn read_presence(raw: &Json, user_id: Option<u64>) {
@@ -367,7 +492,9 @@ fn read_presence(raw: &Json, user_id: Option<u64>) {
       return;
    };
    let mut platforms = HashMap::new();
+   let mut measured = false;
    if let Some(client_status) = raw.get("client_status") {
+      measured = true;
       for (device, status) in client_status.entries() {
          let Some(platform) = Platform::from_str(&device) else {
             continue;
@@ -381,6 +508,17 @@ fn read_presence(raw: &Json, user_id: Option<u64>) {
          platforms.insert(platform, status);
       }
    }
+   let known = STATE.with_borrow(|state| state.presences.get(&id).cloned());
+   // A member list op carries `status` alone, which says nothing about devices: keep what
+   // the last real presence measured, along with its age, instead of erasing it.
+   let (platforms, at) = if measured {
+      (platforms, now())
+   } else {
+      match known {
+         Some(known) => (known.platforms, known.at),
+         None => (platforms, now()),
+      }
+   };
    let status = raw
       .get("status")
       .and_then(|status| status.text())
@@ -391,6 +529,7 @@ fn read_presence(raw: &Json, user_id: Option<u64>) {
          Presence {
             status: Some(status),
             platforms,
+            at,
          }
       }),
    );
@@ -520,6 +659,7 @@ impl Plugin for PlatformIndicators {
       STATE.with_borrow_mut(|state| {
          state.self_id = current_user();
       });
+      restore();
       let all = Filter {
          channel: None,
          guild:   None,
@@ -595,6 +735,7 @@ impl Plugin for PlatformIndicators {
                      Some(Presence {
                         status: Some(status),
                         platforms,
+                        at: now(),
                      }),
                   );
                }
