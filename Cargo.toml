@@ -9,6 +9,7 @@ members  = [
   "relationship-notifier",
   "reviewdb",
   "shader-background",
+  "who-reacted",
 ]
 # A native library for Discord's own process, built for desktop targets on its own.
 exclude  = [ "shader-background/native" ]

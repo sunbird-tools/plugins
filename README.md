@@ -12,6 +12,7 @@ Larger [Sunbird](https://github.com/sunbird-tools/sunbird) plugins, built here a
 | [`platform-indicators`](platform-indicators) | Shows which devices people are online from: desktop, mobile, web or console |
 | [`relationship-notifier`](relationship-notifier) | Notifies you when you lose a friend, a friend request, a server or a group |
 | [`reviewdb`](reviewdb) | Adds a ReviewDB tab to user profiles |
+| [`who-reacted`](who-reacted) | Lists the people who reacted to a message, with their avatars, from its menu |
 
 ## Building
 
