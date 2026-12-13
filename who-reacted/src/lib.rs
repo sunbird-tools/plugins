@@ -431,7 +431,7 @@ struct WhoReacted;
    platform: "desktop",
    grants: [discord_read, http],
    description: "Lists the people who reacted to a message, with their avatars, from its menu",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Ven, KannaDev, newwares, paige, BioTomateDE, ported by TheKingOppaiDragon",
    tags: Hook,
 )]
@@ -446,17 +446,13 @@ impl Plugin for WhoReacted {
                danger: false,
             },
             priority:    0,
-            conditional: true,
+            conditional: false,
             children:    vec![],
          },
       )
       .map_err(|err| err.name().to_owned())?;
       ACTION.set(Some(action));
       Ok(())
-   }
-
-   fn action_visible(_tag: Hook, message: &Message) -> bool {
-      !reactions_of(&message.json()).is_empty()
    }
 
    async fn message_action(_tag: Hook, _child: Option<u32>, message: &Message) {
