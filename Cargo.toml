@@ -4,6 +4,7 @@ members  = [
   "gif-provider-switcher",
   "keyword-notify",
   "message-logger",
+  "notification-volume",
   "permissions-viewer",
   "platform-indicators",
   "relationship-notifier",
