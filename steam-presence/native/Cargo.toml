@@ -1,0 +1,23 @@
+[package]
+name    = "steam-presence-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# The helper the steam-presence plugin loads through Sunbird's `native` grant.
+# The wasm plugin cannot read /proc or open a Unix socket; this does only that,
+# with the decisions it shares with the plugin in ../src/steam.rs. It runs inside
+# Discord's process and is built on its own, for Linux.
+[workspace]
+
+[lib]
+crate-type = [ "cdylib", "rlib" ]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+serde_json = "1"
+
+[profile.release]
+codegen-units = 1
+lto           = true
+opt-level     = "s"
+strip         = true
