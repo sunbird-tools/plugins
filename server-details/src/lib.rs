@@ -1,4 +1,5 @@
-//! Sunbird port of DevilBro's ServerDetails plugin for BetterDiscord.
+//! Server Info as Vencord's ServerInfo shows it, and the details DevilBro's
+//! ServerDetails for BetterDiscord adds to server tooltips.
 
 use std::{
    cell::RefCell,
@@ -15,10 +16,12 @@ use sunbird::plugin::{
       Filter,
       Payload,
       Subscription,
+      request_members,
       subscribe,
    },
    host::{
       defer,
+      local_offset,
       now,
    },
    json::{
@@ -34,10 +37,7 @@ use sunbird::plugin::{
       Rows,
       sql,
    },
-   types::{
-      Icon,
-      Place,
-   },
+   types::Place,
    ui::{
       Action,
       Align,
@@ -49,14 +49,17 @@ use sunbird::plugin::{
       Decorator,
       Dialog,
       DialogSize,
+      Icon,
       Image,
       MenuAction,
+      MenuSide,
       MenuTarget,
       Mounted,
       Node,
       Piece,
       Rendered,
-      Scroll,
+      Select,
+      SelectEntry,
       Space,
       Stack,
       Text,
@@ -64,12 +67,16 @@ use sunbird::plugin::{
       UiError,
       add_menu_action,
       decorate,
-      open_dialog,
+      open_dialog_with_header,
+      open_image,
       open_url,
       toast,
    },
 };
-use sunbird_sdk::Decoration;
+use sunbird_sdk::{
+   Decoration,
+   MenuRow,
+};
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
@@ -87,11 +94,9 @@ struct Options {
 const RETRY_MS: u64 = 30_000;
 /// Discord's epoch, which every snowflake's timestamp counts from.
 const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
+const DAY_MS: u64 = 86_400_000;
 
 const LABEL: u32 = 0xFFB5_BAC1;
-/// Discord's online and member counts' dots, as on an invite.
-const ONLINE_DOT: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><circle cx="15" cy="10" r="4" fill="#23a55a"/></svg>"##;
-const MEMBERS_DOT: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><path fill="#80848e" fill-rule="evenodd" d="M15 6a4 4 0 1 1 0 8a4 4 0 1 1 0-8zm0 1.8a2.2 2.2 0 1 0 0 4.4a2.2 2.2 0 1 0 0-4.4z"/></svg>"##;
 const VALUE: u32 = 0xFFFF_FFFF;
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
@@ -99,11 +104,12 @@ enum Hook {
    Menu,
    Presence,
    Supplemental,
+   Chunk,
    Dialog,
-   Info,
-   Friends,
-   Blocked,
-   Ignored,
+   Tabs,
+   Icon,
+   Banner,
+   Avatar,
    Owner,
    Created,
    Joined,
@@ -131,16 +137,19 @@ impl Hook {
 struct Entry {
    guild:        u64,
    name:         String,
+   description:  Option<String>,
    icon:         Option<String>,
+   banner:       Option<String>,
    vanity:       Option<String>,
    verification: Option<u64>,
    tier:         Option<u64>,
    owner:        Option<String>,
    owner_id:     Option<u64>,
+   /// The owner's picture, once the cache or Discord has told who they are.
+   avatar:       Option<String>,
    created:      Option<u64>,
    joined:       Option<u64>,
    members:      Option<u64>,
-   online:       Option<u64>,
    boosts:       Option<u64>,
    channels:     Option<u64>,
    roles:        Option<u64>,
@@ -240,12 +249,6 @@ async fn guild_data(guild: u64) -> Result<Value, String> {
    {
       return Ok(value);
    }
-   with_counts(guild).await
-}
-
-/// The server as Discord's API sends it, with its member and online counts,
-/// which the cache doesn't keep.
-async fn with_counts(guild: u64) -> Result<Value, String> {
    let res = get(format!("/guilds/{guild}?with_counts=true"))
       .await
       .map_err(|err| err.name().to_owned())?;
@@ -253,6 +256,55 @@ async fn with_counts(guild: u64) -> Result<Value, String> {
       return Err(format!("HTTP {}", res.status));
    }
    Value::parse(&res.body).ok_or_else(|| "Invalid server profile".to_owned())
+}
+
+/// `path`'s picture `hash` on Discord's CDN, moving if it can.
+fn cdn(path: &str, hash: &str) -> String {
+   let kind = if hash.starts_with("a_") { "gif" } else { "png" };
+   format!("https://cdn.discordapp.com/{path}/{hash}.{kind}")
+}
+
+/// `user`'s picture in `guild`, their own without one there.
+async fn picture_of(guild: u64, user: u64) -> Option<String> {
+   let member = row_text(
+      "SELECT json_extract(CAST(v AS TEXT), '$.avatar') AS v FROM members WHERE k = ?",
+      vec![format!("{}:{}", pad(guild), pad(user))],
+   )
+   .await;
+   if let Some(hash) = member.filter(|hash| !hash.is_empty()) {
+      return Some(cdn(&format!("guilds/{guild}/users/{user}/avatars"), &hash));
+   }
+   let data = match row_text("SELECT CAST(v AS TEXT) AS v FROM users WHERE k = ?", vec![
+      pad(user),
+   ])
+   .await
+   {
+      Some(data) => data,
+      None => {
+         let res = get(format!("/users/{user}")).await.ok()?;
+         if res.status != 200 {
+            return None;
+         }
+         res.body
+      },
+   };
+   let data = Value::parse(&data)?;
+   let text = |key: &str| data.get(key)?.text().filter(|s| !s.is_empty());
+   let legacy = text("discriminator").and_then(|tag| tag.parse().ok());
+   Some(avatar(user, text("avatar").as_deref(), legacy.unwrap_or(0)))
+}
+
+/// The account's own picture, or the one Discord gives those without.
+fn avatar(user: u64, hash: Option<&str>, legacy: u64) -> String {
+   if let Some(hash) = hash {
+      return cdn(&format!("avatars/{user}"), hash);
+   }
+   let index = if legacy == 0 {
+      (user >> 22) % 6
+   } else {
+      legacy % 5
+   };
+   format!("https://cdn.discordapp.com/embed/avatars/{index}.png")
 }
 
 async fn load(guild: u64) -> Result<Entry, String> {
@@ -279,20 +331,21 @@ async fn load(guild: u64) -> Result<Entry, String> {
    Ok(Entry {
       guild,
       name: text("name").unwrap_or_else(|| "Server".to_owned()),
-      icon: text("icon")
-         .map(|hash| format!("https://cdn.discordapp.com/icons/{guild}/{hash}.png?size=64")),
+      description: text("description"),
+      icon: text("icon").map(|hash| cdn(&format!("icons/{guild}"), &hash)),
+      banner: text("banner").map(|hash| cdn(&format!("banners/{guild}"), &hash)),
       vanity: text("vanity_url_code").map(|code| format!("discord.gg/{code}")),
       verification: number("verification_level"),
       tier: number("premium_tier"),
       owner,
       owner_id,
+      avatar: None,
       joined,
       created: Some((guild >> 22) + DISCORD_EPOCH_MS),
       members: data
          .get("member_count")
          .or_else(|| data.get("approximate_member_count"))
          .and_then(|v| v.unsigned()),
-      online: data.get("approximate_presence_count").and_then(|v| v.unsigned()),
       boosts: number("premium_subscription_count"),
       channels: count_channels(guild).await,
       roles: data
@@ -462,31 +515,21 @@ fn sync_hover(enabled: bool) {
    }
 }
 
-const TABS: [(Hook, &str); 4] = [
-   (Hook::Info, "Server Info"),
-   (Hook::Friends, "Friends"),
-   (Hook::Blocked, "Blocked Users"),
-   (Hook::Ignored, "Ignored Users"),
-];
+/// The tabs over people, after Server Info.
+const LISTS: [&str; 3] = ["Friends", "Blocked Users", "Ignored Users"];
 
 const PERSON: u32 = 1 << 16;
-
-/// A Discord button, drawn as Primary while `active`, or a ghost list row.
-fn button(label: String, style: ButtonStyle, active: bool) -> Component {
-   Component::Button(Button {
-      label,
-      icon: None,
-      style,
-      active,
-      disabled: false,
-   })
-}
+/// The most people Discord looks up at once.
+const ASK_MOST: usize = 100;
+const BANNER_HEIGHT: u32 = 334;
 
 #[derive(Clone)]
 struct Person {
    id:     u64,
    name:   String,
    avatar: String,
+   /// Whether the cache, or Discord since, has them in the server.
+   member: bool,
 }
 
 type People = [Vec<Person>; 3];
@@ -569,21 +612,31 @@ fn remember(data: &Value) {
    });
 }
 
-// Only read people with a matching cached membership in this server.
-async fn relationships(guild: u64) -> Option<People> {
+/// Everyone the account has as a friend, blocked or ignored, and whether the
+/// cache has them in the server.
+async fn relationships(guild: u64) -> People {
    let rows = sql(
       "SELECT json_extract(CAST(r.v AS TEXT), '$.type') AS kind, COALESCE(json_extract(CAST(r.v \
        AS TEXT), '$.user_ignored'), 0) AS ignored, r.k, COALESCE(NULLIF(json_extract(CAST(u.v AS \
        TEXT), '$.global_name'), ''), json_extract(CAST(u.v AS TEXT), '$.username'), ltrim(r.k, \
        '0')) AS name, json_extract(CAST(u.v AS TEXT), '$.avatar'), json_extract(CAST(u.v AS \
-       TEXT), '$.discriminator') FROM \
-       relationships r JOIN members m ON m.k = ? || r.k LEFT JOIN users u ON u.k = r.k WHERE kind \
-       IN (1, 2) OR ignored = 1 ORDER BY name COLLATE NOCASE"
+       TEXT), '$.discriminator'), m.k IS NOT NULL FROM relationships r LEFT JOIN members m ON m.k \
+       = ? || r.k LEFT JOIN users u ON u.k = r.k WHERE kind IN (1, 2) OR ignored = 1 ORDER BY \
+       name COLLATE NOCASE"
          .to_owned(),
       vec![format!("{}:", pad(guild))],
    )
-   .await
-   .ok()?;
+   .await;
+   let rows = match rows {
+      Ok(rows) => rows,
+      Err(err) => {
+         write(
+            Level::Warn,
+            &format!("server-details: relationships: {err}"),
+         );
+         return People::default();
+      },
+   };
    let mut people = People::default();
    for row in rows.rows {
       let [
@@ -591,33 +644,28 @@ async fn relationships(guild: u64) -> Option<People> {
          ignored,
          Cell::Text(key),
          Cell::Text(name),
-         avatar,
+         picture,
          discriminator,
+         member,
       ] = row.as_slice()
       else {
          continue;
       };
       let Ok(id) = key.parse::<u64>() else { continue };
-      let path = match avatar {
-         Cell::Text(hash) if !hash.is_empty() => format!("avatars/{id}/{hash}.png"),
-         _ => {
-            let legacy = match discriminator {
-               Cell::Text(s) => s.parse::<u64>().unwrap_or_default(),
-               Cell::Integer(n) => u64::try_from(*n).unwrap_or_default(),
-               _ => 0,
-            };
-            let index = if legacy == 0 {
-               (id >> 22) % 6
-            } else {
-               legacy % 5
-            };
-            format!("embed/avatars/{index}.png")
-         },
+      let hash = match picture {
+         Cell::Text(hash) if !hash.is_empty() => Some(hash.as_str()),
+         _ => None,
+      };
+      let legacy = match discriminator {
+         Cell::Text(s) => s.parse().unwrap_or_default(),
+         Cell::Integer(n) => u64::try_from(*n).unwrap_or_default(),
+         _ => 0,
       };
       let person = Person {
          id,
          name: name.clone(),
-         avatar: format!("https://cdn.discordapp.com/{path}?size=64"),
+         avatar: avatar(id, hash, legacy),
+         member: matches!(member, Cell::Integer(1)),
       };
       if matches!(ignored, Cell::Integer(1)) {
          people[2].push(person.clone());
@@ -628,15 +676,22 @@ async fn relationships(guild: u64) -> Option<People> {
          _ => {},
       }
    }
-   Some(people)
+   people
 }
 
 fn picture(url: &str, size: u32) -> Result<Node, UiError> {
    node(Component::Image(Image {
-      url:    url.to_owned(),
+      url:    format!("{url}?size={}", if size > 32 { 128 } else { 64 }),
       width:  size,
       height: size,
    }))
+}
+
+/// `shown`, which opens full size on a click reported to `tag`.
+fn opens(tag: Hook, shown: &Node) -> Result<Node, UiError> {
+   let clickable = Node::create_clickable(tag.into())?;
+   clickable.insert(shown, None);
+   Ok(clickable)
 }
 
 fn person_row(person: &Person) -> Result<Node, UiError> {
@@ -660,44 +715,37 @@ fn person_row(person: &Person) -> Result<Node, UiError> {
    let info = node(Component::Column(stack(Space::None, Align::Start)))?;
    info.insert(&text(&person.name, TextStyle::Heading)?, None);
    if let Some(line) = activity {
-      info.insert(&text(&line, TextStyle::Label)?, None);
+      info.insert(&text(&line, TextStyle::Muted)?, None);
    }
    row.insert(&info, None);
    Ok(row)
 }
 
-fn tab(index: usize, people: Option<&People>, active: bool) -> Component {
-   let mut label = TABS[index].1.to_owned();
-   if index > 0
-      && let Some(groups) = people
-      && !groups[index - 1].is_empty()
-   {
-      label.push_str(&format!(" ({})", groups[index - 1].len()));
-   }
-   button(label, ButtonStyle::Secondary, active)
-}
-
+/// `ms` as Discord's timestamps read: by the clock today and yesterday, with
+/// the date before that, in the device's own time.
 fn timestamp(ms: u64) -> String {
-   format!(
-      "{} {:02}:{:02} UTC",
-      when(ms),
-      ms / 3_600_000 % 24,
-      ms / 60_000 % 60
-   )
+   let local = |ms: u64| ms.saturating_add_signed(i64::from(local_offset(ms).unwrap_or(0)) * 1000);
+   let (at, today) = (local(ms), local(now()) / DAY_MS);
+   let time = format!("{:02}:{:02}", at / 3_600_000 % 24, at / 60_000 % 60);
+   match today.checked_sub(at / DAY_MS) {
+      Some(0) => format!("Today at {time}"),
+      Some(1) => format!("Yesterday at {time}"),
+      _ => {
+         let (year, month, day) = civil_from_days(i64::try_from(at / DAY_MS).unwrap_or(i64::MAX));
+         format!("{month:02}/{day:02}/{year} {time}")
+      },
+   }
 }
 
-fn verification(level: u64) -> Option<String> {
-   Some(
-      match level {
-         0 => "None",
-         1 => "Low",
-         2 => "Medium",
-         3 => "High",
-         4 => "Highest",
-         _ => return None,
-      }
-      .to_owned(),
-   )
+const fn verification(level: Option<u64>) -> &'static str {
+   match level {
+      Some(0) => "None",
+      Some(1) => "Low",
+      Some(2) => "Medium",
+      Some(3) => "High",
+      Some(4) => "Highest",
+      _ => "?",
+   }
 }
 
 fn stack(gap: Space, align: Align) -> Stack {
@@ -720,157 +768,264 @@ fn text(value: &str, style: TextStyle) -> Result<Node, UiError> {
    }))
 }
 
-fn scroll(columns: u8) -> Result<Node, UiError> {
-   node(Component::Scroll(Scroll {
-      max_height: Some(if columns == 1 { 600 } else { 320 }),
-      columns,
-   }))
+fn markup(value: &str) -> Result<Node, UiError> {
+   Node::create_markup(Hook::Dialog.into(), value)
 }
 
-/// `markup` drawn as Discord draws a message, or `plain` on a Sunbird that
-/// can't.
-fn value(plain: Option<String>, markup: Option<String>) -> Result<Node, UiError> {
-   if let Some(markup) = markup
-      && let Ok(node) = Node::create_markup(Hook::Dialog.into(), &markup)
-   {
-      return Ok(node);
-   }
-   text(plain.as_deref().unwrap_or("—"), TextStyle::Body)
+fn owner(entry: &Entry) -> Result<Node, UiError> {
+   let (Some(id), Some(avatar)) = (entry.owner_id, &entry.avatar) else {
+      return text("Loading...", TextStyle::Body);
+   };
+   let row = node(Component::Row(stack(Space::Xs, Align::Center)))?;
+   row.insert(&opens(Hook::Avatar, &picture(avatar, 20)?)?, None);
+   row.insert(&markup(&format!("<@{id}>"))?, None);
+   Ok(row)
 }
 
 fn details(entry: &Entry) -> Result<Node, UiError> {
-   let grid = scroll(3)?;
-   let boosts = entry.boosts.map(|count| {
-      match entry.tier {
-         Some(tier) => format!("{count} (Level {tier})"),
-         None => count.to_string(),
+   let body = |value: &str| text(value, TextStyle::Body);
+   // Discord's timestamps are in its small muted text, wherever they are.
+   let time = |ms: Option<u64>| {
+      match ms {
+         Some(ms) => text(&timestamp(ms), TextStyle::Label),
+         None => body("-"),
       }
-   });
-   let time = |ms: Option<u64>| (ms.map(timestamp), ms.map(|ms| format!("<t:{}:f>", ms / 1000)));
-   let same = |plain: Option<String>| (plain.clone(), plain);
-   for (label, (plain, markup)) in [
-      ("Server Owner", (entry.owner.clone(), entry.owner_id.map(|id| format!("<@{id}>")))),
-      ("Created At", time(entry.created)),
-      ("Joined At", time(entry.joined)),
-      ("Vanity Link", same(entry.vanity.clone())),
-      ("Preferred Locale", same(entry.locale.clone())),
-      ("Verification Level", same(entry.verification.and_then(verification))),
-      ("Server Boosts", same(boosts)),
-      ("Channels", same(entry.channels.map(|n| n.to_string()))),
-      ("Roles", same(entry.roles.map(|n| n.to_string()))),
-   ] {
-      let field = node(Component::Column(stack(Space::Xs, Align::Stretch)))?;
-      field.insert(&text(label, TextStyle::Label)?, None);
-      field.insert(&value(plain, markup)?, None);
-      grid.insert(&field, None);
+   };
+   let count = |count: Option<u64>| body(&count.map_or_else(|| "?".to_owned(), |n| n.to_string()));
+   let fields = [
+      ("Server Owner", owner(entry)?),
+      ("Created At", time(entry.created)?),
+      ("Joined At", time(entry.joined)?),
+      ("Vanity Link", match &entry.vanity {
+         Some(link) => markup(&format!("[{link}](https://{link})"))?,
+         None => body("-")?,
+      }),
+      (
+         "Preferred Locale",
+         body(entry.locale.as_deref().unwrap_or("-"))?,
+      ),
+      (
+         "Verification Level",
+         body(verification(entry.verification))?,
+      ),
+      (
+         "Server Boosts",
+         body(&format!(
+            "{} (Level {})",
+            entry.boosts.unwrap_or(0),
+            entry.tier.unwrap_or(0)
+         ))?,
+      ),
+      ("Channels", count(entry.channels)?),
+      ("Roles", count(entry.roles)?),
+   ];
+   let grid = node(Component::Column(stack(Space::Lg, Align::Stretch)))?;
+   for fields in fields.chunks(3) {
+      let row = node(Component::Row(stack(Space::Lg, Align::Start)))?;
+      for (label, value) in fields {
+         let field = node(Component::Column(stack(Space::Sm, Align::Start)))?;
+         field.insert(&text(label, TextStyle::Heading)?, None);
+         field.insert(value, None);
+         row.insert(&field, None);
+      }
+      grid.insert(&row, None);
    }
    Ok(grid)
 }
 
+/// The open dialog, whose first tab is the server's info and whose others are
+/// the [`People`] in it.
 struct Page {
    _mounted: Mounted,
+   tabs:     Node,
    root:     Node,
-   body:     Node,
-   buttons:  Vec<Node>,
+   body:     Vec<Node>,
    selected: usize,
    entry:    Entry,
-   people:   Option<People>,
+   people:   People,
+   /// Which lists were opened, whose counts show from then on.
+   opened:   [bool; 3],
 }
 
 impl Page {
-   fn open(entry: Entry, people: Option<People>) -> Result<Self, UiError> {
-      let root = node(Component::Column(stack(Space::Md, Align::Stretch)))?;
-      let header = node(Component::Row(stack(Space::Md, Align::Center)))?;
-      // Discord's own icon, which draws the acronym of a server without one.
-      if let Ok(icon) = Node::create_server_icon(Hook::Dialog.into(), entry.guild, 50)
-         .or_else(|err| entry.icon.as_deref().map_or(Err(err), |url| picture(url, 48)))
-      {
-         header.insert(&icon, None);
-      }
+   fn open(entry: Entry, people: People) -> Result<Self, UiError> {
+      let header = node(Component::Column(stack(Space::None, Align::Stretch)))?;
+      let top = node(Component::Row(stack(Space::Sm, Align::Center)))?;
+      // Discord's own icon draws the acronym of a server without one.
+      let icon = match &entry.icon {
+         Some(url) => opens(Hook::Icon, &picture(url, 48)?)?,
+         None => Node::create_server_icon(Hook::Dialog.into(), entry.guild, 50)?,
+      };
+      top.insert(&icon, None);
       let title = node(Component::Column(stack(Space::Xs, Align::Start)))?;
       title.insert(&text(&entry.name, TextStyle::Heading)?, None);
-      let counts = node(Component::Row(stack(Space::Sm, Align::Center)))?;
-      for (count, dot) in [(entry.online, ONLINE_DOT), (entry.members, MEMBERS_DOT)] {
-         if let Some(count) = count {
-            // The dot sits at its box's right edge, against its number.
-            let pair = node(Component::Row(stack(Space::Xs, Align::Center)))?;
-            pair.insert(&node(Component::Icon(Icon::Svg(dot.to_owned())))?, None);
-            pair.insert(&text(&count.to_string(), TextStyle::Muted)?, None);
-            counts.insert(&pair, None);
-         }
+      if let Some(description) = &entry.description {
+         title.insert(&text(description, TextStyle::Body)?, None);
       }
-      title.insert(&counts, None);
-      header.insert(&title, None);
-      root.insert(&header, None);
-      let nav = node(Component::Column(stack(Space::None, Align::Stretch)))?;
-      let tabs = node(Component::Row(stack(Space::Sm, Align::Center)))?;
-      let mut buttons = Vec::with_capacity(TABS.len());
-      for (index, (tag, _)) in TABS.into_iter().enumerate() {
-         let button = Node::create(tag.into(), &tab(index, people.as_ref(), index == 0))?;
-         tabs.insert(&button, None);
-         buttons.push(button);
-      }
-      nav.insert(&tabs, None);
-      nav.insert(&node(Component::Divider)?, None);
-      root.insert(&nav, None);
+      top.insert(&title, None);
+      header.insert(&top, None);
+      let tabs = Node::create_tabs(Hook::Tabs.into(), &tabs(0, &people, [false; 3]))?;
+      header.insert(&tabs, None);
+      let root = node(Component::Column(stack(Space::None, Align::Stretch)))?;
       let footer = node(Component::Row(stack(Space::None, Align::Center)))?;
-      let body = details(&entry)?;
-      root.insert(&body, None);
-      let mounted = open_dialog(
+      let body = info(&entry)?;
+      for part in &body {
+         root.insert(part, None);
+      }
+      let mounted = open_dialog_with_header(
          &Dialog {
             title:    "Server Info".to_owned(),
             subtitle: None,
-            size:     DialogSize::Medium,
+            size:     DialogSize::Large,
          },
+         &header,
          &root,
          Some(&footer),
       )?;
       Ok(Self {
          _mounted: mounted,
+         tabs,
          root,
          body,
-         buttons,
          selected: 0,
          entry,
          people,
+         opened: [false; 3],
       })
    }
 
-   fn select(&mut self, tag: Hook) -> Result<(), UiError> {
-      let Some(index) = TABS.iter().position(|(key, _)| *key == tag) else {
-         return Ok(());
-      };
-      if index == self.selected {
-         return Ok(());
-      }
-      let body = if index == 0 {
-         details(&self.entry)?
-      } else if let Some(people) = &self.people {
-         let members = &people[index - 1];
-         let list = scroll(1)?;
-         if members.is_empty() {
-            let category = TABS[index].1.to_lowercase();
-            let empty = format!("No {category} found among cached server members.");
-            list.insert(&text(&empty, TextStyle::Muted)?, None);
+   fn select(&mut self, tab: usize) -> Result<(), UiError> {
+      self.selected = tab;
+      if let Some(list) = tab.checked_sub(1)
+         && !std::mem::replace(&mut self.opened[list], true)
+      {
+         let missing = self.people[list]
+            .iter()
+            .filter(|person| !person.member)
+            .map(|person| person.id)
+            .collect::<Vec<_>>();
+         for users in missing.chunks(ASK_MOST) {
+            if let Err(err) = request_members(self.entry.guild, users) {
+               write(
+                  Level::Warn,
+                  &format!("server-details: only cached members: {}", err.name()),
+               );
+               break;
+            }
          }
-         for (i, person) in members.iter().enumerate() {
-            let button = Node::create(PERSON + i as u32, &button(person.name.clone(), ButtonStyle::Ghost, false))?;
-            button.insert(&person_row(person)?, None);
-            list.insert(&button, None);
-         }
-         list
-      } else {
-         text("Couldn't read cached server members.", TextStyle::Muted)?
-      };
-      for i in [self.selected, index] {
-         self.buttons[i].update(&tab(i, self.people.as_ref(), i == index))?;
       }
-      self.selected = index;
-      self.root.remove(&self.body);
-      self.root.insert(&body, None);
-      self.body = body;
+      self.draw()
+   }
+
+   /// Draws the tab and the counts anew.
+   fn draw(&mut self) -> Result<(), UiError> {
+      let body = match self.selected.checked_sub(1) {
+         None => info(&self.entry)?,
+         Some(list) => {
+            let rows = node(Component::Column(stack(Space::None, Align::Stretch)))?;
+            let members = self.people[list].iter().filter(|person| person.member);
+            for (index, person) in (0..).zip(members) {
+               let row = Node::create(
+                  PERSON + index,
+                  &Component::Button(Button {
+                     label:    person.name.clone(),
+                     icon:     None,
+                     style:    ButtonStyle::Ghost,
+                     active:   false,
+                     disabled: false,
+                  }),
+               )?;
+               row.insert(&person_row(person)?, None);
+               let menu =
+                  Node::create_user_menu(Hook::Dialog.into(), person.id, Some(self.entry.guild));
+               if let Ok(menu) = menu {
+                  menu.insert(&row, None);
+                  rows.insert(&menu, None);
+               } else {
+                  rows.insert(&row, None);
+               }
+            }
+            vec![rows]
+         },
+      };
+      self
+         .tabs
+         .update_tabs(&tabs(self.selected, &self.people, self.opened))?;
+      for part in std::mem::replace(&mut self.body, body) {
+         self.root.remove(&part);
+      }
+      for part in &self.body {
+         self.root.insert(part, None);
+      }
       Ok(())
    }
+
+   /// Takes in who Discord says is in the server.
+   fn joined(&mut self, data: &Value) -> Result<(), UiError> {
+      if data.get("guild_id").and_then(|id| id_of(&id)) != Some(self.entry.guild) {
+         return Ok(());
+      }
+      let found = data
+         .get("members")
+         .map(|members| members.items())
+         .unwrap_or_default()
+         .iter()
+         .filter_map(|member| id_of(&member.get("user")?.get("id")?))
+         .collect::<HashSet<_>>();
+      let mut more = false;
+      for person in self.people.iter_mut().flatten() {
+         if !person.member && found.contains(&person.id) {
+            person.member = true;
+            more = true;
+         }
+      }
+      if more { self.draw() } else { Ok(()) }
+   }
+}
+
+fn tabs(selected: usize, people: &People, opened: [bool; 3]) -> Select {
+   let lists = LISTS
+      .into_iter()
+      .zip(people)
+      .zip(opened)
+      .map(|((label, people), opened)| {
+         if opened {
+            let count = people.iter().filter(|person| person.member).count();
+            format!("{label} ({count})")
+         } else {
+            label.to_owned()
+         }
+      });
+   Select {
+      entries:  std::iter::once("Server Info".to_owned())
+         .chain(lists)
+         .enumerate()
+         .map(|(index, label)| {
+            SelectEntry {
+               value: index.to_string(),
+               label,
+            }
+         })
+         .collect(),
+      selected: Some(selected.to_string()),
+   }
+}
+
+/// The first tab: the banner, where there is one, over the details.
+fn info(entry: &Entry) -> Result<Vec<Node>, UiError> {
+   let mut parts = Vec::with_capacity(2);
+   if let Some(url) = &entry.banner {
+      // A build that can't crop a picture goes without.
+      if let Ok(banner) = Node::create_banner(
+         Hook::Dialog.into(),
+         &format!("{url}?size=1024"),
+         BANNER_HEIGHT,
+      ) {
+         parts.push(opens(Hook::Banner, &banner)?);
+      }
+   }
+   parts.push(details(entry)?);
+   Ok(parts)
 }
 
 struct ServerDetails;
@@ -880,11 +1035,8 @@ struct ServerDetails;
    grants: [gateway, discord_read],
    settings: Options,
    description: "Right-click a server for Server Info, friends, blocked and ignored users. Optionally show details on hover.",
-   version: "1.0.6",
+   version: "1.1.0",
    author: "TheKingOppaiDragon",
-   // The SDK this plugin pins is newer than the workspace's: its markup and
-   // server icon nodes load only on Sunbird built from that commit on.
-   min_sunbird: "2026.12.17.1452",
 )]
 impl Plugin for ServerDetails {
    async fn init() -> Result<(), String> {
@@ -899,6 +1051,13 @@ impl Plugin for ServerDetails {
          children:    Vec::new(),
       })
       .map_err(|err| err.name())?;
+      // Last of the privacy group, where Vencord's Server Info goes.
+      if let Err(err) = menu.place(MenuSide::With, MenuRow::Privacy.name()) {
+         write(
+            Level::Warn,
+            &format!("server-details: Server Info stays last: {}", err.name()),
+         );
+      }
       ACTION.set(Some(menu));
       let all = Filter {
          channel: None,
@@ -908,6 +1067,7 @@ impl Plugin for ServerDetails {
       let hooks = [
          (Hook::Supplemental, sunbird_sdk::Event::ReadySupplemental),
          (Hook::Presence, sunbird_sdk::Event::PresenceUpdate),
+         (Hook::Chunk, sunbird_sdk::Event::GuildMembersChunk),
       ]
       .into_iter()
       .filter_map(|(tag, event)| subscribe(tag.into(), event.name(), all).ok())
@@ -919,7 +1079,22 @@ impl Plugin for ServerDetails {
 
    async fn gateway_event(tag: u32, payload: &Payload) {
       let data = payload.json();
-      if tag == u32::from(Hook::Supplemental) {
+      if tag == u32::from(Hook::Chunk) {
+         for presence in data
+            .get("presences")
+            .map(|all| all.items())
+            .unwrap_or_default()
+         {
+            remember(&presence);
+         }
+         PAGE.with_borrow_mut(|page| {
+            if let Some(page) = page
+               && page.joined(&data).is_err()
+            {
+               toast("Couldn't display this tab.");
+            }
+         });
+      } else if tag == u32::from(Hook::Supplemental) {
          PRESENCES.with_borrow_mut(HashMap::clear);
          if let Some(friends) = data.get("merged_presences").and_then(|v| v.get("friends")) {
             for friend in friends.items() {
@@ -936,22 +1111,32 @@ impl Plugin for ServerDetails {
    }
 
    async fn menu_action(_tag: u32, _child: Option<u32>, _target: MenuTarget, guild: u64) {
-      let Ok(mut entry) = load(guild).await else {
+      let Ok(entry) = load(guild).await else {
          toast("Couldn't load this server's details.");
          return;
       };
-      if entry.online.is_none()
-         && let Ok(counts) = with_counts(guild).await
-      {
-         let count = |key: &str| counts.get(key).and_then(|v| v.unsigned());
-         entry.online = count("approximate_presence_count");
-         entry.members = entry.members.or_else(|| count("approximate_member_count"));
-      }
-      let people = relationships(guild).await;
-      match Page::open(entry, people) {
+      let owner = entry.owner_id;
+      match Page::open(entry, relationships(guild).await) {
          Ok(page) => PAGE.set(Some(page)),
-         Err(error) => toast(&format!("Couldn't open Server Info ({})", error.name())),
+         Err(error) => {
+            toast(&format!("Couldn't open Server Info ({})", error.name()));
+            return;
+         },
       }
+      let Some(owner) = owner else {
+         return;
+      };
+      let avatar = picture_of(guild, owner).await;
+      PAGE.with_borrow_mut(|page| {
+         if let Some(page) = page
+            && page.entry.guild == guild
+         {
+            page.entry.avatar = avatar;
+            if page.selected == 0 && page.draw().is_err() {
+               toast("Couldn't display this tab.");
+            }
+         }
+      });
    }
 
    async fn ui_event(tag: u32, event: Event, _place: Place) {
@@ -959,20 +1144,40 @@ impl Plugin for ServerDetails {
          (Ok(Hook::Dialog), Event::Dismissed) => {
             PAGE.take();
          },
-         (Ok(tab), Event::Press) => {
+         (Ok(Hook::Tabs), Event::Input(tab)) => {
             PAGE.with_borrow_mut(|page| {
                if let Some(page) = page
+                  && let Ok(tab) = tab.parse()
+                  && tab <= LISTS.len()
                   && page.select(tab).is_err()
                {
                   toast("Couldn't display this tab.");
                }
-            })
+            });
+         },
+         (Ok(picture), Event::Press) => {
+            let url = PAGE.with_borrow(|page| {
+               let entry = &page.as_ref()?.entry;
+               let (url, size) = match picture {
+                  Hook::Icon => (&entry.icon, 512),
+                  Hook::Avatar => (&entry.avatar, 512),
+                  Hook::Banner => (&entry.banner, 1024),
+                  _ => return None,
+               };
+               Some(format!("{}?size={size}", url.as_ref()?))
+            });
+            if let Some(url) = url
+               && open_image(&url).is_err()
+            {
+               toast("Couldn't open this picture.");
+            }
          },
          (Err(PERSON..), Event::Press) => {
             let id = PAGE.with_borrow(|page| {
                let page = page.as_ref()?;
-               let group = page.people.as_ref()?.get(page.selected.checked_sub(1)?)?;
-               Some(group.get((tag - PERSON) as usize)?.id)
+               let list = &page.people[page.selected.checked_sub(1)?];
+               let mut members = list.iter().filter(|person| person.member);
+               Some(members.nth((tag - PERSON) as usize)?.id)
             });
             if let Some(id) = id
                && open_url(&format!("discord://-/users/{id}")).is_err()

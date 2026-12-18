@@ -36,6 +36,7 @@ use sunbird::plugin::{
    host::{
       current_user,
       defer,
+      local_offset,
       now,
       running_on,
       sleep,
@@ -51,6 +52,7 @@ use sunbird::plugin::{
    },
    settings::{
       Kind,
+      Select,
       Spec,
       SwitchSpec,
    },
@@ -60,19 +62,38 @@ use sunbird::plugin::{
       sql,
    },
    types::{
+      Place,
       Platform,
       Snowflake,
    },
    ui::{
       Action,
+      Align,
       Choice,
+      Component,
       Decorator,
+      Dialog,
+      DialogSize,
+      Icon,
+      MenuSide,
+      MenuTarget,
       MessageAction,
+      MessageFold,
+      Mounted,
+      Node,
       Piece,
       Rendered,
+      SelectEntry,
+      Space,
+      Stack,
+      UiError,
+      add_edited_click,
+      add_menu_action,
       add_message_action,
-      choose,
+      add_message_button,
+      add_message_fold,
       decorate,
+      open_dialog,
       toast,
    },
 };
@@ -80,10 +101,18 @@ use sunbird_sdk::{
    Api,
    Decoration,
    Event,
+   MenuRow,
 };
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
+   #[setting(
+      key = "deleteStyle",
+      title = "Delete style",
+      description = "The style of deleted messages",
+      default = DeleteStyle::Text
+   )]
+   delete_style:         DeleteStyle,
    #[setting(
       key = "keepDeleted",
       title = "Keep deleted messages",
@@ -91,6 +120,13 @@ struct Options {
       default = true
    )]
    keep_deleted:         bool,
+   #[setting(
+      key = "collapseDeleted",
+      title = "Collapse deleted messages",
+      description = "Fold deleted messages into one row, like blocked ones. Desktop only",
+      default = false
+   )]
+   collapse_deleted:     bool,
    #[setting(
       key = "keepEdits",
       title = "Keep edit history",
@@ -105,6 +141,14 @@ struct Options {
       default = true
    )]
    keep_attachments:     bool,
+   #[setting(
+      key = "inlineEdits",
+      title = "Show edits in chat",
+      description = "Show earlier versions with the message. Clicking \"(edited)\" shows them \
+                     either way",
+      default = true
+   )]
+   inline_edits:         bool,
    #[setting(
       key = "ignoreBots",
       title = "Ignore bots",
@@ -178,13 +222,32 @@ enum Hook {
    DeleteConfirm,
    Restore,
    Names,
-   RemoveDeleted,
-   ClearLogs,
+   ClearHistory,
+   ToggleHighlight,
+   ClearChat,
+   Dms,
    Fill,
    DeletedText,
+   Edits,
+   Row,
+   HistoryTabs,
+   EditedClick,
+   Toolbar,
+   Media,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, sunbird_sdk::Choice)]
+enum DeleteStyle {
+   #[default]
+   #[choice(value = "text", label = "Red text")]
+   Text,
+   #[choice(value = "overlay", label = "Red overlay")]
+   Overlay,
 }
 
 const RED: u32 = 0xFFF23F43;
+/// Vencord's overlay, Discord's red-430 at 15%.
+const RED_OVERLAY: u32 = 0x26F0_4747;
 const YELLOW: u32 = 0xFFF0B232;
 const DISCORD_EPOCH: u64 = 1_420_070_400_000;
 /// A send nonce is made at send time, so one older than this is an existing
@@ -256,10 +319,28 @@ thread_local! {
    static HISTORY: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static DELETED: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static DELETED_TEXT: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   /// Earlier versions above the content, where the client draws them.
+   static EDITS: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   /// The deleted overlay, where the client draws one.
+   static ROW: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   /// Hides Discord's own toolbar buttons over deleted messages, which none of
+   /// them work on.
+   static TOOLBAR: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   /// Grays the pictures of deleted messages.
+   static MEDIA: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   /// Folds deleted messages into one row while the setting is on.
+   static FOLD: RefCell<Option<MessageFold>> = const { RefCell::new(None) };
    /// Placeholder messages a silent replace created, which should disappear
    /// normally rather than being kept as deleted.
    static PLACEHOLDERS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
    static MENU: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
+   /// Deleted messages shown without their highlight.
+   static PLAIN: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+   /// Each person's DM channel, for the Clear Message Log row on people.
+   static DMS: RefCell<HashMap<u64, u64>> = RefCell::new(HashMap::new());
+   static DIALOG: RefCell<Option<HistoryDialog>> = const { RefCell::new(None) };
+   /// Clicks on Discord's own "(edited)" mark, which open the edit history.
+   static EDITED_CLICK: RefCell<Option<Mounted>> = const { RefCell::new(None) };
    static NAMES: RefCell<Names> = RefCell::new(Names::default());
    /// Whether the host draws Discord markup under messages, naming mentions
    /// and dating timestamps itself.
@@ -645,6 +726,7 @@ fn mark_silent(id: u64, channel: Option<u64>) -> bool {
             }
          });
       }
+      refold();
       save();
    }
    marked
@@ -795,6 +877,7 @@ fn bind(id: Option<u64>) {
          });
       }
    });
+   refold();
 }
 
 fn read_account() {
@@ -807,11 +890,147 @@ fn ensure_account() {
    }
 }
 
+/// `at` moved to the device's local time.
+fn local(at: u64) -> u64 {
+   at.saturating_add_signed(i64::from(local_offset(at).unwrap_or(0)) * 1000)
+}
+
 fn clock(at: u64) -> String {
-   let secs = at / 1000;
+   let secs = local(at) / 1000;
    let hour = (secs / 3600) % 24;
    let minute = (secs / 60) % 60;
    format!("{hour:02}:{minute:02}")
+}
+
+/// `at` as Discord's timestamps read: by the clock today and yesterday, with
+/// the date before that.
+fn when(at: u64) -> String {
+   let days = |at: u64| local(at) / DAY;
+   let time = clock(at);
+   match days(now()).saturating_sub(days(at)) {
+      0 => format!("Today at {time}"),
+      1 => format!("Yesterday at {time}"),
+      _ => {
+         // Days since 1970 to a civil date, after Howard Hinnant's
+         // `civil_from_days`.
+         let z = days(at) + 719_468;
+         let (era, doe) = (z / 146_097, z % 146_097);
+         let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+         let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+         let mp = (5 * doy + 2) / 153;
+         let day = doy - (153 * mp + 2) / 5 + 1;
+         let month = if mp < 10 { mp + 3 } else { mp - 9 };
+         let year = yoe + era * 400 + u64::from(month <= 2);
+         format!("{month:02}/{day:02}/{year} {time}")
+      },
+   }
+}
+
+/// The edit history dialog: the column the shown version goes in, that
+/// version, and every version's text.
+struct HistoryDialog {
+   _dialog:  Mounted,
+   column:   Node,
+   shown:    Node,
+   versions: Vec<String>,
+}
+
+/// Opens Vencord's Message Edit History on message `id`: a tab for each
+/// version by when it was sent or edited, the newest picked.
+fn show_history(id: u64) {
+   let Some(entry) = STATE.with_borrow(|state| state.seen.get(&id).cloned()) else {
+      return;
+   };
+   let mut since = (id >> 22) + DISCORD_EPOCH;
+   let mut versions = Vec::new();
+   for change in entry.changes.iter().filter(|change| !change.removed) {
+      versions.push((since, change.text.clone()));
+      since = change.at;
+   }
+   if versions.is_empty() {
+      return;
+   }
+   versions.push((since, entry.content));
+   let newest = versions.len() - 1;
+   let tabs = sunbird::plugin::ui::Select {
+      entries:  versions
+         .iter()
+         .enumerate()
+         .map(|(at, (time, _))| {
+            SelectEntry {
+               value: at.to_string(),
+               label: when(*time),
+            }
+         })
+         .collect(),
+      selected: Some(newest.to_string()),
+   };
+   let opened = (|| -> Result<HistoryDialog, UiError> {
+      let tag = Hook::HistoryTabs.into();
+      let column = Node::create(
+         tag,
+         &Component::Column(Stack {
+            gap:   Space::Lg,
+            align: Align::Stretch,
+            wrap:  false,
+         }),
+      )?;
+      let tabs = Node::create_tabs(tag, &tabs)?;
+      let shown = Node::create_markup(tag, &versions[newest].1)?;
+      column.insert(&tabs, None);
+      column.insert(&shown, None);
+      // No buttons, so no Close: Vencord's has only the header's.
+      let footer = Node::create(
+         tag,
+         &Component::Row(Stack {
+            gap:   Space::None,
+            align: Align::End,
+            wrap:  false,
+         }),
+      )?;
+      let dialog = open_dialog(
+         &Dialog {
+            title:    "Message Edit History".to_owned(),
+            subtitle: None,
+            size:     DialogSize::Large,
+         },
+         &column,
+         Some(&footer),
+      )?;
+      Ok(HistoryDialog {
+         _dialog: dialog,
+         column,
+         shown,
+         versions: versions.into_iter().map(|(_, text)| text).collect(),
+      })
+   })();
+   match opened {
+      Ok(dialog) => DIALOG.set(Some(dialog)),
+      Err(err) => write(Level::Warn, &format!("edit history: {err:?}")),
+   }
+}
+
+/// Shows version `at` in the open edit history.
+fn pick_version(at: &str) {
+   DIALOG.with_borrow_mut(|dialog| {
+      let Some(dialog) = dialog.as_mut() else {
+         return;
+      };
+      let Some(text) = at
+         .parse::<usize>()
+         .ok()
+         .and_then(|at| dialog.versions.get(at))
+      else {
+         return;
+      };
+      let Ok(shown) = Node::create_markup(Hook::HistoryTabs.into(), text) else {
+         return;
+      };
+      dialog.column.remove(&dialog.shown);
+      dialog.column.insert(&shown, None);
+      // The tabs draw the pick themselves.
+      dialog.shown = shown;
+   });
 }
 
 /// `text` with Discord's markdown and token characters escaped, for names
@@ -919,25 +1138,23 @@ fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
       entry.channel = channel;
       entry.guild = guild;
       entry.deleted_at.get_or_insert_with(now);
-      Some((!entry.changes.is_empty(), copy))
+      Some((!entry.changes.is_empty(), copy, channel, guild))
    });
-   let Some((history, copy)) = marked else {
+   let Some((history, copy, channel, guild)) = marked else {
       return false;
    };
+   learn_dm(channel, guild);
    // Invalidation requests a redraw without queuing a synthetic gateway update.
-   for decorator in [&DELETED, &DELETED_TEXT] {
+   for decorator in [&DELETED, &DELETED_TEXT, &ROW, &MEDIA] {
       decorator.with_borrow(|decorator| {
          if let Some(decorator) = decorator.as_ref() {
             decorator.invalidate(Some(id));
          }
       });
    }
+   refold();
    if history {
-      HISTORY.with_borrow(|decorator| {
-         if let Some(decorator) = decorator.as_ref() {
-            decorator.invalidate(Some(id));
-         }
-      });
+      history_changed(id);
    }
    if !copy {
       defer(Hook::Fill.into(), id);
@@ -1114,11 +1331,60 @@ fn unmark_deleted(id: u64) {
    save();
 }
 
-fn redraw(id: u64) {
-   for decorator in [&HISTORY, &DELETED, &DELETED_TEXT] {
+/// Asks again for the history drawn on `id`.
+fn history_changed(id: u64) {
+   for decorator in [&HISTORY, &EDITS] {
       decorator.with_borrow(|decorator| {
          if let Some(decorator) = decorator.as_ref() {
             decorator.invalidate(Some(id));
+         }
+      });
+   }
+}
+
+/// Folds the messages shown as deleted, or none while the setting is off.
+fn refold() {
+   let options = Options::load();
+   if !options.collapse_deleted {
+      FOLD.take();
+      return;
+   }
+   let deleted = STATE.with_borrow(|state| {
+      state
+         .seen
+         .iter()
+         .filter(|(_, entry)| {
+            entry.deleted_at.is_some() && !excluded_entry(&options, entry, state.account)
+         })
+         .map(|(id, _)| *id)
+         .collect::<Vec<_>>()
+   });
+   FOLD.with_borrow_mut(|fold| {
+      if fold.is_none() {
+         *fold = add_message_fold("{count} deleted message", "{count} deleted messages").ok();
+      }
+      if let Some(fold) = fold {
+         fold.update(&deleted);
+      }
+   });
+}
+
+/// Redraws message `id`, or every message.
+fn redraw(id: impl Into<Option<u64>>) {
+   let id = id.into();
+   refold();
+   for decorator in [
+      &HISTORY,
+      &EDITS,
+      &DELETED,
+      &DELETED_TEXT,
+      &ROW,
+      &TOOLBAR,
+      &MEDIA,
+   ] {
+      decorator.with_borrow(|decorator| {
+         if let Some(decorator) = decorator.as_ref() {
+            decorator.invalidate(id);
          }
       });
    }
@@ -1170,7 +1436,9 @@ fn forget(id: u64) -> Forgotten {
       Forgotten::Nothing => {},
       Forgotten::Live => redraw(id),
       Forgotten::Deleted { channel, guild } => {
-         if !take_down(id, channel, guild) {
+         if take_down(id, channel, guild) {
+            refold();
+         } else {
             redraw(id);
          }
       },
@@ -1214,45 +1482,21 @@ fn clear_saved() {
    }
 }
 
-async fn confirm_clear() {
-   let options = vec![
-      Choice {
-         label:  "Clear".to_owned(),
-         icon:   None,
-         danger: true,
-      },
-      Choice {
-         label:  "Cancel".to_owned(),
-         icon:   None,
-         danger: false,
-      },
-   ];
-   let picked = choose(
-      Some("Clear Message Logs?".to_owned()),
-      Some(
-         "Forgets every deleted message and edit history Message Logger kept, saved ones \
-          included"
-            .to_owned(),
-      ),
-      options,
-   )
-   .await;
-   if picked == Some(0) {
-      clear_saved();
-   }
-}
-
-fn add_menu_row(tag: Hook, label: &str, danger: bool) -> Option<Action> {
-   add_message_action(tag.into(), &MessageAction {
+fn conditional(label: &str, icon: Option<Icon>, danger: bool) -> MessageAction {
+   MessageAction {
       row:         Choice {
          label: label.to_owned(),
-         icon: None,
+         icon,
          danger,
       },
       priority:    0,
       conditional: true,
       children:    Vec::new(),
-   })
+   }
+}
+
+fn add_menu_row(tag: Hook, label: &str, icon: Option<Icon>, danger: bool) -> Option<Action> {
+   add_message_action(tag.into(), &conditional(label, icon, danger))
    .inspect_err(|err| write(Level::Warn, &format!("message menu is unavailable ({err:?})")))
    .ok()
 }
@@ -1354,7 +1598,7 @@ struct MessageLogger;
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_write],
    description: "Keeps deleted messages and edit history",
-   version: "0.4.19",
+   version: "0.5.0",
    author: "amaanq",
    tags: Hook,
    settings: Options,
@@ -1397,13 +1641,50 @@ impl Plugin for MessageLogger {
       HISTORY.set(Some(history));
       DELETED.set(Some(deleted));
       DELETED_TEXT.set(deleted_text);
+      if desktop() {
+         EDITS.set(decorate(Hook::Edits.into(), Decoration::MessageEdits.name(), 1).ok());
+         ROW.set(decorate(Hook::Row.into(), Decoration::MessageRow.name(), 1).ok());
+         TOOLBAR.set(decorate(Hook::Toolbar.into(), Decoration::MessageToolbar.name(), 1).ok());
+         MEDIA.set(decorate(Hook::Media.into(), Decoration::MessageMedia.name(), 1).ok());
+         EDITED_CLICK.set(add_edited_click(Hook::EditedClick.into()).ok());
+      }
       // Clear shows only on messages this plugin keeps something for, rather
       // than on every message.
-      let menu = [
-         add_menu_row(Hook::RemoveDeleted, "Remove Deleted Message", true),
-         add_menu_row(Hook::ClearLogs, "Clear Message Logs", true),
+      let mut menu = vec![
+         add_menu_row(
+            Hook::ToggleHighlight,
+            "Toggle Deleted Highlight",
+            Some(Icon::Mana("Eye".to_owned())),
+            false,
+         ),
+         // Mana has no history icon, Vencord's mark, so its clock stands in.
+         add_menu_row(
+            Hook::ClearHistory,
+            "Clear Message History",
+            Some(Icon::Mana("Clock".to_owned())),
+            true,
+         ),
+         add_message_button(
+            Hook::ClearHistory.into(),
+            &conditional("Clear history", Some(Icon::Mana("Clock".to_owned())), false),
+         )
+         .ok(),
       ];
+      // Chats, not servers, as Vencord has it.
+      for target in [MenuTarget::Channel, MenuTarget::User] {
+         // Every row of a phone's channel menu has an icon.
+         let icon = (!desktop()).then(|| Icon::Mana("Clock".to_owned()));
+         let row = conditional("Clear Message Log", icon, true);
+         menu.push(
+            add_menu_action(Hook::ClearChat.into(), target, &row)
+               .ok()
+               .inspect(|action| {
+                  let _ = action.place(MenuSide::With, MenuRow::MarkRead.name());
+               }),
+         );
+      }
       MENU.set(menu.into_iter().flatten().collect());
+      defer(Hook::Dms.into(), 0);
 
       let messages_get = intercept_responses(Hook::MessagesGet.into(), &Route {
          method:   Some(Method::Get),
@@ -1584,13 +1865,10 @@ impl Plugin for MessageLogger {
                entry.changes = changes.clone();
             });
             if old.is_some() {
-               HISTORY.with_borrow(|decorator| {
-                  if let Some(decorator) = decorator.as_ref() {
-                     decorator.invalidate(Some(id));
-                  }
-               });
+               history_changed(id);
             }
             if changed {
+               learn_dm(Some(channel), message.guild());
                save();
             }
             Verdict::Keep
@@ -1654,6 +1932,7 @@ impl Plugin for MessageLogger {
    async fn gateway_event(tag: Hook, _payload: &Payload) {
       if tag == Hook::Ready {
          read_account();
+         learn_dms().await;
       }
    }
 
@@ -1669,7 +1948,11 @@ impl Plugin for MessageLogger {
       })?;
       match tag {
          Hook::History => {
-            if !options.keep_edits || entry.changes.is_empty() {
+            if !options.keep_edits
+               || !options.inline_edits
+               || entry.changes.is_empty()
+               || EDITS.with_borrow(Option::is_some)
+            {
                return None;
             }
             let color = entry.deleted_at.is_some().then_some(RED);
@@ -1705,10 +1988,17 @@ impl Plugin for MessageLogger {
                tint:   None,
             })
          },
+         Hook::Deleted | Hook::DeletedText | Hook::Row | Hook::Media
+            if PLAIN.with_borrow(|plain| plain.contains(&id)) =>
+         {
+            None
+         },
          Hook::Deleted => {
             let at = entry.deleted_at?;
             let (label, at, color) = match entry.silent_at {
                Some(silent) => ("Silently deleted", silent, YELLOW),
+               // Desktop shows a delete by its style alone, as Vencord does.
+               None if DELETED_TEXT.with_borrow(Option::is_some) => return None,
                None => ("Deleted", at, RED),
             };
             Some(Rendered {
@@ -1726,10 +2016,62 @@ impl Plugin for MessageLogger {
          },
          Hook::DeletedText => {
             entry.deleted_at?;
-            Some(Rendered {
-               pieces: Vec::new(),
-               tint:   Some(RED),
+            let overlay =
+               options.delete_style == DeleteStyle::Overlay && ROW.with_borrow(Option::is_some);
+            (!overlay).then(|| {
+               Rendered {
+                  pieces: Vec::new(),
+                  tint:   Some(RED),
+               }
             })
+         },
+         Hook::Row => {
+            entry.deleted_at?;
+            (options.delete_style == DeleteStyle::Overlay).then(|| {
+               Rendered {
+                  pieces: Vec::new(),
+                  tint:   Some(RED_OVERLAY),
+               }
+            })
+         },
+         Hook::Toolbar | Hook::Media => {
+            entry.deleted_at.map(|_| {
+               Rendered {
+                  pieces: Vec::new(),
+                  tint:   None,
+               }
+            })
+         },
+         Hook::Edits => {
+            if !options.keep_edits || !options.inline_edits {
+               return None;
+            }
+            let guild = entry.guild;
+            let (pieces, missing) = NAMES.with_borrow_mut(|names| {
+               let mut missing = false;
+               for mention in history_mentions(&entry) {
+                  missing |= names.asked.insert((guild.unwrap_or(0), mention));
+               }
+               let names = InGuild { names, guild };
+               let at = now();
+               let pieces = entry
+                  .changes
+                  .iter()
+                  .filter(|change| !change.removed)
+                  .map(|change| {
+                     Piece {
+                        text:  markup::plain(&change.text, &names, at),
+                        color: None,
+                        icons: Vec::new(),
+                     }
+                  })
+                  .collect::<Vec<_>>();
+               (pieces, missing)
+            });
+            if missing {
+               defer(Hook::Names.into(), id);
+            }
+            (!pieces.is_empty()).then_some(Rendered { pieces, tint: None })
          },
          _ => None,
       }
@@ -1883,6 +2225,10 @@ impl Plugin for MessageLogger {
    }
 
    async fn deferred(tag: Hook, id: u64) {
+      if tag == Hook::Dms {
+         learn_dms().await;
+         return;
+      }
       if tag == Hook::Names {
          resolve_names(id).await;
          return;
@@ -1926,19 +2272,15 @@ impl Plugin for MessageLogger {
             }
          },
          OptionsKey::DaysToKeep => save(),
-         OptionsKey::IgnoreSelf
+         OptionsKey::CollapseDeleted => refold(),
+         OptionsKey::DeleteStyle
+         | OptionsKey::KeepEdits
+         | OptionsKey::InlineEdits
+         | OptionsKey::IgnoreSelf
          | OptionsKey::IgnoreBots
          | OptionsKey::IgnoreUsers
          | OptionsKey::IgnoreChannels
-         | OptionsKey::IgnoreGuilds => {
-            for decorator in [&HISTORY, &DELETED, &DELETED_TEXT] {
-               decorator.with_borrow(|decorator| {
-                  if let Some(decorator) = decorator.as_ref() {
-                     decorator.invalidate(None);
-                  }
-               });
-            }
-         },
+         | OptionsKey::IgnoreGuilds => redraw(None),
          _ => {},
       }
    }
@@ -1954,8 +2296,8 @@ impl Plugin for MessageLogger {
          return false;
       };
       let shown: fn(&Entry) -> bool = match tag {
-         Hook::RemoveDeleted => |entry| entry.deleted_at.is_some(),
-         Hook::ClearLogs => has_history,
+         Hook::ToggleHighlight => |entry| entry.deleted_at.is_some(),
+         Hook::ClearHistory => has_history,
          _ => return false,
       };
       ensure_account();
@@ -1969,16 +2311,113 @@ impl Plugin for MessageLogger {
    }
 
    async fn message_action(tag: Hook, _child: Option<u32>, message: &Message) {
+      let Some(id) = message.id() else {
+         return;
+      };
       match tag {
-         Hook::RemoveDeleted => {
-            if let Some(id) = message.id() {
-               remove(id);
-            }
+         Hook::ClearHistory => remove(id),
+         Hook::ToggleHighlight => {
+            PLAIN.with_borrow_mut(|plain| {
+               if !plain.remove(&id) {
+                  plain.insert(id);
+               }
+            });
+            redraw(id);
          },
-         Hook::ClearLogs => confirm_clear().await,
          _ => {},
       }
    }
+
+   async fn edited_clicked(_tag: Hook, message: u64) {
+      show_history(message);
+   }
+
+   async fn ui_event(tag: Hook, event: exports::sunbird::plugin::ui_handler::Event, _place: Place) {
+      use exports::sunbird::plugin::ui_handler::Event as UiEvent;
+      match (tag, event) {
+         (Hook::HistoryTabs, UiEvent::Input(at)) => pick_version(&at),
+         (Hook::HistoryTabs, UiEvent::Dismissed) => DIALOG.set(None),
+         _ => {},
+      }
+   }
+
+   fn menu_action_visible(tag: Hook, target: MenuTarget, id: u64) -> bool {
+      tag == Hook::ClearChat && !logged_in(chat_of(target, id)).is_empty()
+   }
+
+   async fn menu_action(tag: Hook, _child: Option<u32>, target: MenuTarget, id: u64) {
+      if tag != Hook::ClearChat {
+         return;
+      }
+      let mut forgot = false;
+      for id in logged_in(chat_of(target, id)) {
+         forgot |= !matches!(forget(id), Forgotten::Nothing);
+      }
+      if forgot {
+         save();
+      }
+   }
+}
+
+/// The chat a channel or person menu is on: the channel, or the person's DM.
+fn chat_of(target: MenuTarget, id: u64) -> Option<u64> {
+   match target {
+      MenuTarget::Channel => Some(id),
+      MenuTarget::User => DMS.with_borrow(|dms| dms.get(&id).copied()),
+      MenuTarget::Guild => None,
+   }
+}
+
+/// The messages with history kept in `chat`.
+fn logged_in(chat: Option<u64>) -> Vec<u64> {
+   let Some(chat) = chat else {
+      return Vec::new();
+   };
+   let options = Options::load();
+   STATE.with_borrow(|state| {
+      state
+         .seen
+         .iter()
+         .filter(|(_, entry)| {
+            entry.channel == Some(chat)
+               && has_history(entry)
+               && !excluded_entry(&options, entry, state.account)
+         })
+         .map(|(id, _)| *id)
+         .collect()
+   })
+}
+
+/// Reads each person's DM channel from Discord's cache.
+/// Reads whose DM `channel` is when it was opened after the last read.
+fn learn_dm(channel: Option<u64>, guild: Option<u64>) {
+   if guild.is_none()
+      && channel.is_some_and(|channel| DMS.with_borrow(|dms| dms.values().all(|dm| *dm != channel)))
+   {
+      defer(Hook::Dms.into(), 0);
+   }
+}
+
+async fn learn_dms() {
+   const DMS_SQL: &str = "SELECT json_extract(CAST(v AS TEXT), '$.id'), json_extract(CAST(v AS \
+                          TEXT), '$.recipient_ids') FROM channels WHERE json_extract(CAST(v AS \
+                          TEXT), '$.type') = 1";
+   let found = rows(DMS_SQL.to_owned(), Vec::new())
+      .await
+      .iter()
+      .filter_map(|row| {
+         let channel = cell_text(row.first())?.parse().ok()?;
+         // `["123"]` or `[123]`, one person in a DM.
+         let recipients = cell_text(row.get(1))?;
+         let user = recipients
+            .split(|c: char| !c.is_ascii_digit())
+            .find(|part| !part.is_empty())?
+            .parse()
+            .ok()?;
+         Some((user, channel))
+      })
+      .collect::<HashMap<u64, u64>>();
+   DMS.set(found);
 }
 
 fn history_mentions(entry: &Entry) -> HashSet<markup::Mention> {
@@ -2183,11 +2622,7 @@ async fn resolve_names(id: u64) {
       names.channels.extend(found.channels);
       names.roles.extend(found.roles);
    });
-   HISTORY.with_borrow(|decorator| {
-      if let Some(decorator) = decorator.as_ref() {
-         decorator.invalidate(Some(id));
-      }
-   });
+   history_changed(id);
 }
 
 fn define_settings() {
@@ -2195,11 +2630,31 @@ fn define_settings() {
    let _ = options;
    sunbird::plugin::settings::define(&[
       Spec {
+         key:         "deleteStyle".to_owned(),
+         title:       "Delete style".to_owned(),
+         description: Some("The style of deleted messages".to_owned()),
+         kind:        Kind::Select(Select {
+            options: DeleteStyle::choices(),
+            default: DeleteStyle::Text.as_str().to_owned(),
+         }),
+      },
+      Spec {
          key:         "keepDeleted".to_owned(),
          title:       "Keep deleted messages".to_owned(),
          description: Some("Keep deleted messages, in red".to_owned()),
          kind:        Kind::Switch(SwitchSpec {
             default: true,
+            holds:   None,
+         }),
+      },
+      Spec {
+         key:         "collapseDeleted".to_owned(),
+         title:       "Collapse deleted messages".to_owned(),
+         description: Some(
+            "Fold deleted messages into one row, like blocked ones. Desktop only".to_owned(),
+         ),
+         kind:        Kind::Switch(SwitchSpec {
+            default: false,
             holds:   None,
          }),
       },
@@ -2216,6 +2671,18 @@ fn define_settings() {
          key:         "keepAttachments".to_owned(),
          title:       "Keep removed attachments".to_owned(),
          description: Some("Leave attachments an edit took off the message in place".to_owned()),
+         kind:        Kind::Switch(SwitchSpec {
+            default: true,
+            holds:   None,
+         }),
+      },
+      Spec {
+         key:         "inlineEdits".to_owned(),
+         title:       "Show edits in chat".to_owned(),
+         description: Some(
+            "Show earlier versions with the message. Clicking \"(edited)\" shows them either way"
+               .to_owned(),
+         ),
          kind:        Kind::Switch(SwitchSpec {
             default: true,
             holds:   None,

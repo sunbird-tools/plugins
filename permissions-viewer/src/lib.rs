@@ -8,12 +8,16 @@ use std::{
 
 use exports::sunbird::plugin::ui_handler::Event;
 use sunbird::plugin::{
-   entities::Message,
    host::{
+      Platform,
       defer,
       now,
+      running_on,
    },
-   json::Value,
+   json::{
+      Kind,
+      Value,
+   },
    log::{
       Level,
       write,
@@ -28,6 +32,7 @@ use sunbird::plugin::{
       Place,
    },
    ui::{
+      Action,
       Align,
       Button,
       ButtonStyle,
@@ -36,111 +41,404 @@ use sunbird::plugin::{
       Decorator,
       Dialog,
       DialogSize,
+      Image,
+      MenuSide,
+      MenuTarget,
       MessageAction,
       Mounted,
       Node,
       Piece,
       Rendered,
-      Scroll,
       Space,
       Stack,
       Text,
       TextStyle,
-      add_message_action,
+      UiError,
+      add_menu_action,
       add_profile_section,
       copy,
       current_place,
+      discord_texts,
       open_dialog,
+      open_image,
       toast,
    },
 };
+use sunbird_sdk::MenuRow;
 
 const PAGE_TAG: u32 = 0;
-const COPY: u32 = 1;
 const SECTION_TAG: u32 = 2;
-const CLOSE: u32 = 3;
-/// Role list rows are tagged `ROLE + View::of_pick` number.
-const ROLE: u32 = 16;
-/// Info buttons are tagged `INFO + ` their row's index.
+/// The list's rows are tagged `ENTRY + ` their index.
+const ENTRY: u32 = 16;
+/// Info buttons are tagged `INFO + ` their permission's index.
 const INFO: u32 = 1 << 16;
-// Discord's own permission editor marks, as Vencord's viewer draws them.
+/// Rows of an entry's menu are tagged `MENU + ` four times its index, plus a
+/// `MenuItem`.
+const MENU: u32 = 1 << 20;
+// Discord's own permission editor marks in the box Vencord's viewer draws, a
+// 1px border in Discord's `background-mod-strong` around the 24px mark.
 // Desktop tints an SVG with its fill, and phones show it as an image.
-const ALLOWED: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="#23a55a" d="M8.99991 16.17L4.82991 12L3.40991 13.41L8.99991 19L20.9999 7.00003L19.5899 5.59003L8.99991 16.17Z"/></svg>"##;
-const DENIED: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="#f23f43" d="M18.4 4L12 10.4L5.6 4L4 5.6L10.4 12L4 18.4L5.6 20L12 13.6L18.4 20L20 18.4L13.6 12L20 5.6L18.4 4Z"/></svg>"##;
+const ALLOWED: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="26" height="26" viewBox="0 0 26 26"><rect fill="none" stroke="#97979f" stroke-opacity=".2" x=".5" y=".5" width="25" height="25"/><path transform="translate(1 1)" fill="#23a55a" d="M8.99991 16.17L4.82991 12L3.40991 13.41L8.99991 19L20.9999 7.00003L19.5899 5.59003L8.99991 16.17Z"/></svg>"##;
+const DENIED: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="26" height="26" viewBox="0 0 26 26"><rect fill="none" stroke="#97979f" stroke-opacity=".2" x=".5" y=".5" width="25" height="25"/><path transform="translate(1 1)" fill="#f23f43" d="M18.4 4L12 10.4L5.6 4L4 5.6L10.4 12L4 18.4L5.6 20L12 13.6L18.4 20L20 18.4L13.6 12L20 5.6L18.4 4Z"/></svg>"##;
 
 const EVERYONE: &str = "@everyone";
 const ADMINISTRATOR: u32 = 3;
 const VIEW_CHANNEL: u32 = 10;
 const READ_MESSAGE_HISTORY: u32 = 16;
 const THREADS: [u32; 3] = [10, 11, 12];
+/// How tall Vencord's lists are at most, and how wide the one on the left.
+const HEIGHT: u32 = 760;
+const LIST_WIDTH: u32 = 200;
+/// How many of a role's members its menu names.
+const NAMED: usize = 8;
 
-const GROUPS: [(&str, &[(u32, &str)]); 3] = [
-   ("General", &[
-      (10, "View Channels"),
-      (4, "Manage Channels"),
-      (28, "Manage Roles"),
-      (43, "Create Expressions"),
-      (30, "Manage Expressions"),
-      (7, "View Audit Log"),
-      (19, "View Server Insights"),
-      (41, "View Server Subscription Insights"),
-      (29, "Manage Webhooks"),
-      (5, "Manage Server"),
-      (0, "Create Invite"),
-      (26, "Change Nickname"),
-      (27, "Manage Nicknames"),
-      (1, "Kick Members"),
-      (2, "Ban Members"),
-      (40, "Timeout Members"),
-      (44, "Create Events"),
-      (33, "Manage Events"),
-      (3, "Administrator"),
-   ]),
-   ("Text", &[
-      (11, "Send Messages"),
-      (38, "Send Messages in Threads"),
-      (35, "Create Public Threads"),
-      (36, "Create Private Threads"),
-      (14, "Embed Links"),
-      (15, "Attach Files"),
-      (6, "Add Reactions"),
-      (18, "Use External Emoji"),
-      (37, "Use External Stickers"),
-      (17, "Mention @everyone, @here, and All Roles"),
-      (13, "Manage Messages"),
-      (51, "Pin Messages"),
-      (52, "Bypass Slowmode"),
-      (34, "Manage Threads"),
-      (16, "Read Message History"),
-      (12, "Send Text-to-Speech Messages"),
-      (46, "Send Voice Messages"),
-      (49, "Create Polls"),
-      (31, "Use Application Commands"),
-      (50, "Use External Apps"),
-   ]),
-   ("Voice", &[
-      (20, "Connect"),
-      (21, "Speak"),
-      (9, "Video"),
-      (39, "Use Activities"),
-      (42, "Use Soundboard"),
-      (45, "Use External Sounds"),
-      (25, "Use Voice Activity"),
-      (8, "Priority Speaker"),
-      (22, "Mute Members"),
-      (23, "Deafen Members"),
-      (24, "Move Members"),
-      (48, "Set Voice Channel Status"),
-      (32, "Request to Speak"),
-   ]),
+/// Every permission by its bit, in Discord's order, with the name Discord gives
+/// it, and the key and English of Discord's own description.
+const PERMISSIONS: [(u32, &str, &str, &str); 52] = [
+   (
+      0,
+      "Create invite",
+      "ROLE_PERMISSIONS_CREATE_INSTANT_INVITE_DESCRIPTION",
+      "Allows members to invite new people to this server.",
+   ),
+   (
+      1,
+      "Kick, approve, and reject members",
+      "ROLE_PERMISSIONS_KICK_MEMBERS_AND_REVIEW_APPLICATION_DESCRIPTION",
+      "Kick will remove other members from this server. Kicked members will be able to rejoin if \
+       they have another invite. If the server enables Member Requirements, this permission \
+       enables the ability to approve or reject members who request to join.",
+   ),
+   (
+      2,
+      "Ban members",
+      "ROLE_PERMISSIONS_BAN_MEMBERS_DESCRIPTION",
+      "Allows members to permanently ban and delete the message history of other members from \
+       this server.",
+   ),
+   (
+      3,
+      "Administrator",
+      "ROLE_PERMISSIONS_ADMINISTRATOR_DESCRIPTION",
+      "Members with this permission will have every permission and will also bypass all channel \
+       specific permissions or restrictions (for example, these members would get access to all \
+       private channels). **This is a dangerous permission to grant**.",
+   ),
+   (
+      4,
+      "Manage channels",
+      "ROLE_PERMISSIONS_MANAGE_CHANNELS_DESCRIPTION",
+      "Allows members to create, edit, or delete channels.",
+   ),
+   (
+      5,
+      "Manage server",
+      "ROLE_PERMISSIONS_MANAGE_SERVER_DESCRIPTION",
+      "Allow members to change this server's name, switch regions, view all invites, add apps to \
+       this server and create and update AutoMod rules.",
+   ),
+   (
+      26,
+      "Change nickname",
+      "ROLE_PERMISSIONS_CHANGE_NICKNAME_DESCRIPTION",
+      "Allows members to change their own nickname, a custom name for just this server.",
+   ),
+   (
+      27,
+      "Manage nicknames",
+      "ROLE_PERMISSIONS_MANAGE_NICKNAMES_DESCRIPTION",
+      "Allows members to change the nicknames of other members.",
+   ),
+   (
+      28,
+      "Manage roles",
+      "ROLE_PERMISSIONS_MANAGE_ROLES_DESCRIPTION",
+      "Allows members to create new roles and edit or delete roles lower than their highest role. \
+       Also allows members to change permissions of individual channels that they have access to.",
+   ),
+   (
+      29,
+      "Manage webhooks",
+      "ROLE_PERMISSIONS_MANAGE_WEBHOOKS_DESCRIPTION",
+      "Allows members to create, edit, or delete webhooks, which can post messages from other \
+       apps or sites into this server.",
+   ),
+   (
+      30,
+      "Manage expressions",
+      "ROLE_PERMISSIONS_MANAGE_EXPRESSIONS_DESCRIPTION",
+      "Allows members to edit or remove custom emoji, stickers, and sounds in this server.",
+   ),
+   (
+      43,
+      "Create expressions",
+      "ROLE_PERMISSIONS_CREATE_EXPRESSIONS_DESCRIPTION",
+      "Allows members to add custom emoji, stickers, and sounds in this server.",
+   ),
+   (
+      7,
+      "View audit log",
+      "ROLE_PERMISSIONS_VIEW_AUDIT_LOG_DESCRIPTION",
+      "Allows members to view a record of who made which changes in this server.",
+   ),
+   (
+      10,
+      "View channels",
+      "ROLE_PERMISSIONS_VIEW_CHANNEL_DESCRIPTION",
+      "Allows members to view channels by default (excluding private channels).",
+   ),
+   (
+      19,
+      "View server insights",
+      "ROLE_PERMISSIONS_VIEW_GUILD_ANALYTICS_DESCRIPTION",
+      "Allows members to view Server Insights, which shows data on community growth, engagement, \
+       and more. This will allow them to see certain data about channel activity, even for \
+       channels they cannot access.",
+   ),
+   (
+      41,
+      "View server subscription insights",
+      "ROLE_PERMISSIONS_VIEW_CREATOR_MONETIZATION_ANALYTICS_DESCRIPTION",
+      "Allows members to view Server Subscription Insights, which shows data on revenue, \
+       subscribers, and free trials.",
+   ),
+   (
+      40,
+      "Timeout members",
+      "ROLE_PERMISSIONS_MODERATE_MEMBER_DESCRIPTION",
+      "When you put a user in timeout they will not be able to send messages in chat, reply \
+       within threads, react to messages, or speak in voice or Stage channels.",
+   ),
+   (
+      11,
+      "Send messages",
+      "ROLE_PERMISSIONS_SEND_MESSAGES_WITH_FORUMS_DESCRIPTION",
+      "Allow members to send messages in text channels and create posts in forum channels.",
+   ),
+   (
+      12,
+      "Send text-to-speech messages",
+      "ROLE_PERMISSIONS_SEND_TTS_MESSAGES_DESCRIPTION",
+      "Allows members to send text-to-speech messages by starting a message with /tts. These \
+       messages can be heard by anyone focused on the channel.",
+   ),
+   (
+      13,
+      "Manage messages",
+      "ROLE_PERMISSIONS_MANAGE_MESSAGES_DESCRIPTION",
+      "Allows members to delete or remove embeds from messages by other members.",
+   ),
+   (
+      51,
+      "Pin messages",
+      "ROLE_PERMISSIONS_PIN_MESSAGES_DESCRIPTION",
+      "Allows members to pin or unpin any message.",
+   ),
+   (
+      14,
+      "Embed links",
+      "ROLE_PERMISSIONS_EMBED_LINKS_DESCRIPTION",
+      "Allows links that members share to show embedded content in text channels.",
+   ),
+   (
+      15,
+      "Attach files",
+      "ROLE_PERMISSIONS_ATTACH_FILES_DESCRIPTION",
+      "Allows members to upload files or media in text channels.",
+   ),
+   (
+      16,
+      "Read message history",
+      "ROLE_PERMISSIONS_READ_MESSAGE_HISTORY_DESCRIPTION",
+      "Allows members to read previous messages sent in channels. If this permission is disabled, \
+       members only see messages sent when they are online. This does not fully apply to threads \
+       and forum posts.",
+   ),
+   (
+      17,
+      "Mention @everyone, @here, and all roles",
+      "ROLE_PERMISSIONS_MENTION_EVERYONE_DESCRIPTION",
+      "Allows members to use @everyone (everyone in the server) or @here (only online members in \
+       that channel). They can also @mention all roles, even if the role’s “Allow anyone to \
+       mention this role” permission is disabled.",
+   ),
+   (
+      18,
+      "Use external emojis",
+      "ROLE_PERMISSIONS_USE_EXTERNAL_EMOJIS_DESCRIPTION",
+      "Allows members to use emoji from other servers, if they’re a Discord Nitro member.",
+   ),
+   (
+      6,
+      "Add reactions",
+      "ROLE_PERMISSIONS_ADD_REACTIONS_DESCRIPTION",
+      "Allows members to add new emoji reactions to a message. If this permission is disabled, \
+       members can still react using any existing reactions on a message.",
+   ),
+   (
+      31,
+      "Use application commands",
+      "ROLE_PERMISSIONS_USE_APPLICATION_COMMANDS_GUILD_DESCRIPTION",
+      "Allows members to use commands from applications, including slash commands and context \
+       menu commands.",
+   ),
+   (
+      34,
+      "Manage threads",
+      "ROLE_PERMISSIONS_MANAGE_THREADS_AND_FORUMS_DESCRIPTION",
+      "Allows members to rename, delete, close, and turn on slow mode for threads and posts. They \
+       can also view private threads.",
+   ),
+   (
+      35,
+      "Create public threads",
+      "ROLE_PERMISSIONS_CREATE_PUBLIC_THREADS_DESCRIPTION",
+      "Allow members to create threads that everyone in a channel can view.",
+   ),
+   (
+      36,
+      "Create private threads",
+      "ROLE_PERMISSIONS_CREATE_PRIVATE_THREADS_DESCRIPTION",
+      "Allow members to create invite-only threads.",
+   ),
+   (
+      37,
+      "Use external stickers",
+      "ROLE_PERMISSIONS_USE_EXTERNAL_STICKERS_DESCRIPTION",
+      "Allows members to use stickers from other servers, if they’re a Discord Nitro member.",
+   ),
+   (
+      38,
+      "Send messages in threads",
+      "ROLE_PERMISSIONS_SEND_MESSAGES_IN_THREADS_AND_FORUM_POSTS_DESCRIPTION",
+      "Allow members to send messages in threads and in posts on forum channels.",
+   ),
+   (
+      46,
+      "Send voice messages",
+      "ROLE_PERMISSIONS_SEND_VOICE_MESSAGE_GUILD_DESCRIPTION",
+      "Allows members to send voice messages.",
+   ),
+   (
+      49,
+      "Create polls",
+      "ROLE_PERMISSIONS_SEND_POLLS_DESCRIPTION_GUILD",
+      "Allows members to create polls.",
+   ),
+   (
+      52,
+      "Bypass slowmode",
+      "ROLE_PERMISSIONS_BYPASS_SLOWMODE_DESCRIPTION",
+      "Allows members to send messages without being affected by slowmode.",
+   ),
+   (
+      50,
+      "Use external apps",
+      "ROLE_PERMISSIONS_USE_EXTERNAL_APPS_GUILD_DESCRIPTION",
+      "Allows apps that members have added to their account to post messages. When disabled, the \
+       messages will be private.",
+   ),
+   (
+      20,
+      "Connect",
+      "ROLE_PERMISSIONS_CONNECT_DESCRIPTION",
+      "Allows members to join voice channels and hear others.",
+   ),
+   (
+      21,
+      "Speak",
+      "ROLE_PERMISSIONS_SPEAK_DESCRIPTION",
+      "Allows members to talk in voice channels. If this permission is disabled, members are \
+       default muted until somebody with the “Mute Members” permission un-mutes them.",
+   ),
+   (
+      22,
+      "Mute members",
+      "ROLE_PERMISSIONS_MUTE_MEMBERS_DESCRIPTION",
+      "Allows members to mute other members in voice channels for everyone.",
+   ),
+   (
+      23,
+      "Deafen members",
+      "ROLE_PERMISSIONS_DEAFEN_MEMBERS_DESCRIPTION",
+      "Allows members to deafen other members in voice channels, which means they won’t be able \
+       to speak or hear others.",
+   ),
+   (
+      24,
+      "Move members",
+      "ROLE_PERMISSIONS_MOVE_MEMBERS_DESCRIPTION",
+      "Allows members to disconnect or move other members between voice channels that the member \
+       with this permission has access to.",
+   ),
+   (
+      25,
+      "Use voice activity",
+      "ROLE_PERMISSIONS_USE_VAD_DESCRIPTION",
+      "Allows members to speak in voice channels by simply talking. If this permission is \
+       disabled, members are required to use Push-to-talk. Good for controlling background noise \
+       or noisy members.",
+   ),
+   (
+      8,
+      "Priority speaker",
+      "ROLE_PERMISSIONS_PRIORITY_SPEAKER_DESCRIPTION",
+      "Allows members to be more easily heard in voice channels. When activated, the volume of \
+       others without this permission will be automatically lowered.",
+   ),
+   (
+      9,
+      "Video",
+      "ROLE_PERMISSIONS_STREAM_DESCRIPTION",
+      "Allows members to share their video, screen share, or stream a game in this server.",
+   ),
+   (
+      39,
+      "Use activities",
+      "ROLE_PERMISSIONS_USE_EMBEDDED_ACTIVITIES_DESCRIPTION",
+      "Allows members to use Activities.",
+   ),
+   (
+      42,
+      "Use soundboard",
+      "ROLE_PERMISSIONS_USE_SOUNDBOARD_DESCRIPTION",
+      "Allows members to send sounds from server soundboard.",
+   ),
+   (
+      45,
+      "Use external sounds",
+      "ROLE_PERMISSIONS_USE_EXTERNAL_SOUNDS_DESCRIPTION",
+      "Allows members to use sounds from other servers, if they're a Discord Nitro member.",
+   ),
+   (
+      48,
+      "Set voice channel status",
+      "VOICE_CHANNEL_STATUS_PERMISSION_DESCRIPTION",
+      "Allows members to create and edit voice channel status.",
+   ),
+   (
+      32,
+      "Request to speak",
+      "ROLE_PERMISSIONS_REQUEST_TO_SPEAK_DESCRIPTION",
+      "Allow requests to speak in Stage channels. Stage moderators manually approve or deny each \
+       request.",
+   ),
+   (
+      33,
+      "Manage events",
+      "ROLE_PERMISSIONS_MANAGE_EVENTS_DESCRIPTION",
+      "Allows members to edit and cancel events.",
+   ),
+   (
+      44,
+      "Create events",
+      "ROLE_PERMISSIONS_CREATE_EVENTS_DESCRIPTION",
+      "Allows members to create events.",
+   ),
 ];
 
-fn name_of(bit: u32) -> Option<&'static str> {
-   GROUPS
-      .iter()
-      .flat_map(|(_, perms)| perms.iter())
-      .find(|(key, _)| *key == bit)
-      .map(|(_, name)| *name)
+fn known_bit(bit: u32) -> bool {
+   PERMISSIONS.iter().any(|(known, ..)| *known == bit)
 }
 
 #[derive(Clone, Default)]
@@ -149,6 +447,17 @@ struct Role {
    name:        String,
    position:    u32,
    permissions: u64,
+   /// 0xRRGGBB, unless the role keeps the default color.
+   color:       Option<u32>,
+   /// Its image, or an emoji.
+   icon:        Option<RoleIcon>,
+}
+
+#[derive(Clone)]
+enum RoleIcon {
+   /// Its address, without a size.
+   Image(String),
+   Emoji(String),
 }
 
 #[derive(Default)]
@@ -161,7 +470,6 @@ struct Granted {
 #[derive(Default)]
 struct Permissions {
    roles:     Vec<Role>,
-   everyone:  u64,
    all:       Option<String>,
    server:    Granted,
    channel:   Option<Granted>,
@@ -170,16 +478,8 @@ struct Permissions {
 
 #[derive(Default, sunbird_sdk::FromJson)]
 struct Channel {
-   name:      Option<String>,
    r#type:    Option<u32>,
    parent_id: Option<u64>,
-}
-
-#[derive(Clone, Default)]
-struct Author {
-   id:          u64,
-   username:    String,
-   global_name: Option<String>,
 }
 
 fn bits_of(value: u64) -> Vec<u32> {
@@ -189,7 +489,7 @@ fn bits_of(value: u64) -> Vec<u32> {
 fn known(value: u64) -> Vec<u32> {
    bits_of(value)
       .into_iter()
-      .filter(|bit| name_of(*bit).is_some())
+      .filter(|bit| known_bit(*bit))
       .collect()
 }
 
@@ -278,17 +578,11 @@ fn unix_days(year: i64, month: i64, day: i64) -> Option<i64> {
    Some(julian - 2_440_588)
 }
 
-fn compute(
-   guild_id: u64,
-   user_id: u64,
-   guild: &Value,
-   member: &Value,
-   overwrites: Option<&[Value]>,
-   now_ms: u64,
-) -> Permissions {
+/// The server's roles, highest first, with @everyone last.
+fn guild_roles(guild: &Value) -> Vec<Role> {
    let list = match guild.get("roles") {
-      Some(value) if value.kind() == sunbird::plugin::json::Kind::Array => value.items(),
-      Some(value) if value.kind() == sunbird::plugin::json::Kind::Object => {
+      Some(value) if value.kind() == Kind::Array => value.items(),
+      Some(value) if value.kind() == Kind::Object => {
          value
             .entries()
             .into_iter()
@@ -297,33 +591,64 @@ fn compute(
       },
       _ => Vec::new(),
    };
-   let all_roles: Vec<Role> = list
+   let mut roles = list
       .iter()
       .filter_map(|item| {
          let id = big(&item.get("id")?);
-         let permissions = big(&item.get("permissions")?);
-         let name = item
-            .get("name")
-            .and_then(|value| value.text())
-            .unwrap_or_default();
-         let position = item
-            .get("position")
-            .and_then(|value| value.unsigned())
-            .unwrap_or(0) as u32;
+         let text = |key: &str| {
+            item
+               .get(key)
+               .and_then(|value| value.text())
+               .filter(|text| !text.is_empty())
+         };
+         let number = |key: &str| {
+            item
+               .get(key)
+               .and_then(|value| value.unsigned())
+               .and_then(|value| u32::try_from(value).ok())
+               .unwrap_or(0)
+         };
+         let image = |hash| format!("https://cdn.discordapp.com/role-icons/{id}/{hash}.png");
          Some(Role {
             id,
-            name,
-            position,
-            permissions,
+            name: text("name").unwrap_or_default(),
+            position: number("position"),
+            permissions: big(&item.get("permissions")?),
+            color: Some(number("color")).filter(|color| *color != 0),
+            icon: text("icon")
+               .map(|hash| RoleIcon::Image(image(hash)))
+               .or_else(|| text("unicode_emoji").map(RoleIcon::Emoji)),
          })
       })
-      .collect();
+      .collect::<Vec<_>>();
+   // Roles in the same place go by age, as Discord lists them.
+   roles.sort_by_key(|role| (std::cmp::Reverse(role.position), role.id));
+   roles
+}
 
+fn owner_of(guild: &Value) -> Option<u64> {
+   guild
+      .get("properties")
+      .and_then(|properties| properties.get("owner_id"))
+      .or_else(|| guild.get("owner_id"))
+      .map(|owner| big(&owner))
+      .filter(|owner| *owner != 0)
+}
+
+fn compute(
+   guild_id: u64,
+   user_id: u64,
+   guild: &Value,
+   member: &Value,
+   overwrites: Option<&[Value]>,
+   now_ms: u64,
+) -> Permissions {
+   let all_roles = guild_roles(guild);
    let everyone = all_roles.iter().find(|role| role.id == guild_id).cloned();
 
    let member_role_ids: HashSet<u64> = member
       .get("roles")
-      .filter(|roles| roles.kind() == sunbird::plugin::json::Kind::Array)
+      .filter(|roles| roles.kind() == Kind::Array)
       .map(|roles| roles.items().iter().map(big).collect())
       .unwrap_or_default();
 
@@ -348,15 +673,8 @@ fn compute(
       server.value |= role.permissions;
    }
 
-   let owner_id = guild
-      .get("properties")
-      .and_then(|properties| properties.get("owner_id"))
-      .or_else(|| guild.get("owner_id"))
-      .map(|owner| big(&owner))
-      .filter(|owner| *owner != 0);
-
    let mut all = None;
-   if owner_id == Some(user_id) {
+   if owner_of(guild) == Some(user_id) {
       all = Some("Server owner".to_owned());
    } else if server.value & (1 << ADMINISTRATOR) != 0 {
       let source = server
@@ -376,7 +694,6 @@ fn compute(
    if let Some(all) = all {
       return Permissions {
          roles,
-         everyone: everyone.map_or(0, |role| role.permissions),
          all: Some(all),
          server,
          channel: None,
@@ -483,7 +800,6 @@ fn compute(
    }
    Permissions {
       roles,
-      everyone: everyone.map_or(0, |role| role.permissions),
       all,
       server,
       channel,
@@ -498,133 +814,247 @@ fn timeout(granted: &mut Granted) {
       .retain(|bit, _| granted.value & (1 << bit) != 0);
 }
 
-/// What the page lists: everything the member ends up with, or what one of
-/// their roles grants by itself (`roles[n]`, and `@everyone` past the end).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum View {
-   All,
-   Role(usize),
+/// What an entry of the list on the left allows.
+enum Rule {
+   /// What the role grants by itself.
+   Grants(u64),
+   /// What a channel's overwrite changes, leaving out the rest.
+   Overwrite { allow: u64, deny: u64 },
+   /// Everything a member ends up with, and why.
+   Total(Box<Permissions>),
 }
 
-impl View {
-   const fn of_pick(pick: usize) -> Self {
-      match pick {
-         0 => Self::All,
-         pick => Self::Role(pick - 1),
+enum Who {
+   Role(Role),
+   Member {
+      id:     u64,
+      name:   String,
+      avatar: String,
+   },
+   Owner,
+   Total,
+}
+
+struct Entry {
+   who:  Who,
+   rule: Rule,
+}
+
+impl Entry {
+   fn role(role: Role) -> Self {
+      Self {
+         rule: Rule::Grants(role.permissions),
+         who:  Who::Role(role),
       }
+   }
+
+   fn name(&self) -> &str {
+      match &self.who {
+         Who::Role(role) => &role.name,
+         Who::Member { name, .. } => name,
+         Who::Owner => "@owner",
+         Who::Total => "All permissions",
+      }
+   }
+
+   const fn id(&self) -> Option<u64> {
+      match &self.who {
+         Who::Role(role) => Some(role.id),
+         Who::Member { id, .. } => Some(*id),
+         Who::Owner | Who::Total => None,
+      }
+   }
+
+   /// The entry's row in the list: a dot in the role's color or the member's
+   /// avatar, the role's icon, then the name.
+   fn row(&self) -> Result<Node, UiError> {
+      /// The gray of a role with no color.
+      const PLAIN: u32 = 0x99_AA_B5;
+      let row = Node::create(0, &Component::Row(stack(Space::Sm, Align::Center)))?;
+      let phone = matches!(running_on(), Platform::Android | Platform::Ios);
+      let dot = |color: u32| {
+         // Phones draw every icon 20px wide.
+         let (size, at) = if phone { (20, -4) } else { (12, 0) };
+         let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="{at} {at} {size} {size}"><circle fill="#{color:06x}" cx="6" cy="6" r="6"/></svg>"##
+         );
+         Node::create(0, &Component::Icon(Icon::Svg(svg)))
+      };
+      match &self.who {
+         Who::Role(role) => {
+            row.insert(&dot(role.color.unwrap_or(PLAIN))?, None);
+            if let Some(icon) = role_icon(role)? {
+               row.insert(&icon, None);
+            }
+         },
+         Who::Member { avatar, .. } => row.insert(&image(avatar)?, None),
+         Who::Owner => row.insert(&dot(PLAIN)?, None),
+         Who::Total => {},
+      }
+      let mut name = self.name().to_owned();
+      // Phones keep the list as wide as its longest name, and Vencord cuts
+      // the ones that don't fit too.
+      if phone && let Some((cut, _)) = name.char_indices().nth(14) {
+         name.truncate(cut);
+         name.push('…');
+      }
+      row.insert(&text(&name, TextStyle::Body)?, None);
+      if matches!(self.who, Who::Owner) {
+         let crown = Node::create(0, &Component::Icon(Icon::Mana("Crown".to_owned())))?;
+         row.insert(&crown, None);
+      }
+      Ok(row)
+   }
+
+   /// The permissions the right side lists.
+   fn lines(&self) -> Vec<Line> {
+      PERMISSIONS
+         .iter()
+         .filter_map(|&(bit, name, _, about)| {
+            let has = |value: u64| value & (1 << bit) != 0;
+            let (on, why) = match &self.rule {
+               Rule::Grants(value) => (has(*value), None),
+               Rule::Overwrite { allow, .. } if has(*allow) => (true, None),
+               Rule::Overwrite { deny, .. } if has(*deny) => (false, None),
+               Rule::Overwrite { .. } => return None,
+               Rule::Total(total) => total.line(bit),
+            };
+            // A tooltip is plain text, which Discord's markdown has no place
+            // in.
+            let about = DESCRIPTIONS
+               .with_borrow(|known| known.get(&bit).cloned())
+               .unwrap_or_else(|| about.to_owned())
+               .replace("**", "");
+            Some(Line {
+               name,
+               on,
+               about: why.map_or_else(|| about.clone(), |why| format!("{about} {why}.")),
+            })
+         })
+         .collect()
+   }
+}
+
+impl Permissions {
+   /// Whether the member has permission `bit`, and what decided it.
+   fn line(&self, bit: u32) -> (bool, Option<String>) {
+      if let Some(all) = &self.all {
+         return (true, Some(all.clone()));
+      }
+      let granted = self.channel.as_ref().unwrap_or(&self.server);
+      if granted.value & (1 << bit) == 0 {
+         let why = granted
+            .denied
+            .get(&bit)
+            .map(|why| format!("Denied by {why}"));
+         let why = why.or_else(|| self.timed_out.then(|| "They are timed out".to_owned()));
+         return (false, why);
+      }
+      (
+         true,
+         granted
+            .source
+            .get(&bit)
+            .map(|source| format!("From {source}")),
+      )
    }
 }
 
 /// One permission on the page.
 struct Line {
-   name:   &'static str,
-   on:     bool,
-   detail: String,
+   name:  &'static str,
+   on:    bool,
+   about: String,
 }
 
-fn role_name(permissions: &Permissions, index: usize) -> &str {
-   permissions
-      .roles
-      .get(index)
-      .map_or(EVERYONE, |role| role.name.as_str())
+/// What a right click on an entry offers, as Vencord's role menu does.
+#[derive(Clone, Copy)]
+enum MenuItem {
+   Color,
+   Id,
+   Icon,
+   Members,
 }
 
-fn lines(permissions: &Permissions, view: View) -> Vec<(&'static str, Vec<Line>)> {
-   GROUPS
-      .iter()
-      .map(|(group, perms)| {
-         let lines = perms
-            .iter()
-            .map(|&(bit, name)| {
-               let has = |value: u64| value & (1 << bit) != 0;
-               let (on, detail) = match (view, &permissions.all, &permissions.channel) {
-                  (View::Role(index), ..) => {
-                     let value = permissions
-                        .roles
-                        .get(index)
-                        .map_or(permissions.everyone, |role| role.permissions);
-                     (has(value), String::new())
-                  },
-                  (View::All, Some(all), _) => (true, all.clone()),
-                  (View::All, None, Some(channel)) if !has(channel.value) => {
-                     let why = channel.denied.get(&bit);
-                     (
-                        false,
-                        why.map(|why| format!("denied by {why}"))
-                           .unwrap_or_default(),
-                     )
-                  },
-                  (View::All, None, granted) => {
-                     let granted = granted.as_ref().unwrap_or(&permissions.server);
-                     let source = granted.source.get(&bit);
-                     (
-                        has(granted.value),
-                        source
-                           .map(|source| format!("from {source}"))
-                           .unwrap_or_default(),
-                     )
-                  },
-               };
-               Line { name, on, detail }
-            })
-            .collect();
-         (*group, lines)
-      })
-      .collect()
-}
-
-fn subtitle(permissions: &Permissions, view: View, channel: &str) -> String {
-   match (view, &permissions.all) {
-      (View::Role(index), _) => {
-         format!(
-            "What {} grants on the server",
-            role_name(permissions, index)
-         )
-      },
-      (View::All, Some(all)) => format!("{all}, so every permission"),
-      (View::All, None) if permissions.timed_out => {
-         "Timed out, so only View Channels and Read Message History apply".to_owned()
-      },
-      (View::All, None) if permissions.channel.is_some() => {
-         format!("What they can do in #{channel}")
-      },
-      (View::All, None) => "What they can do on the server".to_owned(),
-   }
-}
-
-fn copy_text(title: &str, permissions: &Permissions, channel: &str) -> String {
-   let roles = std::iter::once(EVERYONE)
-      .chain(permissions.roles.iter().map(|role| role.name.as_str()))
-      .collect::<Vec<_>>()
-      .join(", ");
-   let mut text = format!(
-      "{title}\nRoles: {roles}\n{}",
-      subtitle(permissions, View::All, channel)
-   );
-   for (group, lines) in lines(permissions, View::All) {
-      text.push_str(&format!("\n\n{group}"));
-      for line in lines {
-         let mark = if line.on { '✓' } else { '✗' };
-         text.push_str(&format!("\n{mark} {}", line.name));
-         if !line.detail.is_empty() {
-            text.push_str(&format!(" ({})", line.detail));
-         }
+impl Entry {
+   fn menu(&self) -> &'static [(MenuItem, &'static str, &'static str)] {
+      const COLOR: (MenuItem, &str, &str) = (MenuItem::Color, "Copy Role Color", "PaintPalette");
+      const ID: (MenuItem, &str, &str) = (MenuItem::Id, "Copy Role ID", "Id");
+      const ICON: (MenuItem, &str, &str) = (MenuItem::Icon, "View Role Icon", "Image");
+      match &self.who {
+         Who::Role(role) => {
+            match (role.color, &role.icon) {
+               (Some(_), Some(RoleIcon::Image(_))) => &[COLOR, ID, ICON],
+               (Some(_), _) => &[COLOR, ID],
+               (None, Some(RoleIcon::Image(_))) => &[ID, ICON],
+               (None, _) => &[ID],
+            }
+         },
+         Who::Member { .. } => &[(MenuItem::Id, "Copy User ID", "Id")],
+         Who::Owner | Who::Total => &[],
       }
    }
-   text
-}
 
-fn pick_label(permissions: &Permissions, pick: usize) -> String {
-   match View::of_pick(pick) {
-      View::All => "All permissions".to_owned(),
-      View::Role(index) => role_name(permissions, index).to_owned(),
+   fn run(&self, item: u32) {
+      let role = match &self.who {
+         Who::Role(role) => Some(role),
+         _ => None,
+      };
+      if item == MenuItem::Color as u32 {
+         if let Some(color) = role.and_then(|role| role.color) {
+            copy(&format!("#{color:06x}"));
+         }
+      } else if item == MenuItem::Id as u32 {
+         if let Some(id) = self.id() {
+            copy(&id.to_string());
+         }
+      } else if item == MenuItem::Icon as u32
+         && let Some(RoleIcon::Image(url)) = role.and_then(|role| role.icon.as_ref())
+         && let Err(err) = open_image(url)
+      {
+         toast(&format!("Could not open the icon: {}", err.name()));
+      }
    }
 }
 
-/// A row of the role list, Discord's sidebar style.
-fn role_row(label: &str, active: bool) -> Component {
+/// A row of an entry's menu.
+fn menu_button(entry: u32, item: MenuItem, label: &str, icon: &str) -> Result<Node, UiError> {
+   Node::create(
+      MENU + entry * 4 + item as u32,
+      &Component::Button(Button {
+         label:    label.to_owned(),
+         icon:     Some(Icon::Mana(icon.to_owned())),
+         style:    ButtonStyle::Ghost,
+         active:   false,
+         disabled: false,
+      }),
+   )
+}
+
+/// A role's image or emoji, as its rows show it.
+fn role_icon(role: &Role) -> Result<Option<Node>, UiError> {
+   match &role.icon {
+      Some(RoleIcon::Image(url)) => image(&format!("{url}?size=40")).map(Some),
+      Some(RoleIcon::Emoji(emoji)) => text(emoji, TextStyle::Body).map(Some),
+      None => Ok(None),
+   }
+}
+
+fn image(url: &str) -> Result<Node, UiError> {
+   Node::create(
+      0,
+      &Component::Image(Image {
+         url:    url.to_owned(),
+         width:  20,
+         height: 20,
+      }),
+   )
+}
+
+/// A row of the list on the left, Discord's sidebar style.
+fn list_row(entry: &Entry, active: bool) -> Component {
    Component::Button(Button {
-      label: label.to_owned(),
+      label: entry.name().to_owned(),
       icon: None,
       style: ButtonStyle::Ghost,
       active,
@@ -632,117 +1062,137 @@ fn role_row(label: &str, active: bool) -> Component {
    })
 }
 
-fn colored(value: &str, style: TextStyle, color: Option<u32>) -> Result<Node, String> {
+fn text(value: &str, style: TextStyle) -> Result<Node, UiError> {
    Node::create(
       0,
       &Component::Text(Text {
          value: value.to_owned(),
          style,
-         color,
+         color: None,
       }),
    )
-   .map_err(|err| err.name().to_owned())
 }
 
-/// A column, which takes the row's width left over by its siblings.
-fn cell(content: &Node) -> Result<Node, String> {
-   let cell = Node::create(0, &Component::Column(stack(Space::None, Align::Start)))
-      .map_err(|err| err.name().to_owned())?;
-   cell.insert(content, None);
-   Ok(cell)
+/// The permissions as drawn on the right.
+#[derive(Default)]
+struct Lines {
+   list:  Vec<Node>,
+   /// What holds each permission on phones, where its description opens.
+   cells: Vec<Node>,
+   /// The permission whose description is open.
+   about: Option<(usize, Node)>,
 }
 
-/// The list for `view`: each group's name, then a row per permission with a
-/// red cross or green check and an info button (tagged `INFO + n`) saying
-/// why, and the text each info button shows.
-fn list_rows(permissions: &Permissions, view: View) -> Result<(Vec<Node>, Vec<String>), String> {
-   let fail = |err: sunbird::plugin::ui::UiError| err.name().to_owned();
-   let mut nodes = Vec::new();
-   let mut details = Vec::new();
-   for (group, lines) in lines(permissions, view) {
-      nodes.push(colored(group, TextStyle::Label, None)?);
-      for line in lines {
-         let row =
-            Node::create(0, &Component::Row(stack(Space::Md, Align::Center))).map_err(fail)?;
-         let mark = if line.on { ALLOWED } else { DENIED };
-         let mark = Node::create(0, &Component::Icon(Icon::Svg(mark.to_owned()))).map_err(fail)?;
-         row.insert(&mark, None);
-         row.insert(&cell(&colored(line.name, TextStyle::Body, None)?)?, None);
-         let tag = INFO + u32::try_from(details.len()).map_err(|err| err.to_string())?;
-         let info = Node::create(
-            tag,
-            &Component::Button(Button {
-               label:    "Why".to_owned(),
-               icon:     Some(Icon::Mana("CircleInformation".to_owned())),
-               style:    ButtonStyle::Icon,
-               active:   false,
-               disabled: false,
-            }),
-         )
-         .map_err(fail)?;
-         row.insert(&info, None);
-         nodes.push(row);
-         nodes.push(Node::create(0, &Component::Divider).map_err(fail)?);
-         let state = if line.on { "Allowed" } else { "Denied" };
-         details.push(if line.detail.is_empty() {
-            format!("{}: {state}", line.name)
-         } else {
-            format!("{}: {state}, {}", line.name, line.detail)
-         });
-      }
+/// What `entry` allows: a row per permission with a green check or red cross
+/// and an info button (tagged `INFO + n`) saying what it is. On phones the
+/// whole row is that button, with a line between rows as the panes draw one,
+/// under the entry's full name, which the list may have cut.
+fn permission_rows(entry: &Entry, phone: bool) -> Result<Lines, UiError> {
+   let mut list = Vec::new();
+   let mut cells = Vec::new();
+   if phone {
+      list.push(text(entry.name(), TextStyle::Heading)?);
    }
-   Ok((nodes, details))
+   for (tag, line) in (INFO..).zip(entry.lines()) {
+      let info = |style, icon| {
+         Component::Button(Button {
+            label: line.about.clone(),
+            icon,
+            style,
+            active: false,
+            disabled: false,
+         })
+      };
+      let icon = Icon::Mana("CircleInformation".to_owned());
+      let row = Node::create(0, &Component::Row(stack(Space::Sm, Align::Center)))?;
+      let mark = if line.on { ALLOWED } else { DENIED };
+      row.insert(
+         &Node::create(0, &Component::Icon(Icon::Svg(mark.to_owned())))?,
+         None,
+      );
+      // A column takes the row's width left over by its siblings.
+      let name = Node::create(0, &Component::Column(stack(Space::None, Align::Start)))?;
+      name.insert(&text(line.name, TextStyle::Body)?, None);
+      row.insert(&name, None);
+      if !phone {
+         let info = Node::create(tag, &info(ButtonStyle::Icon, Some(icon)))?;
+         row.insert(&info, None);
+         list.push(row);
+         continue;
+      }
+      row.insert(&Node::create(0, &Component::Icon(icon))?, None);
+      let cell = Node::create(0, &Component::Column(stack(Space::Xs, Align::Stretch)))?;
+      cell.insert(&row, None);
+      let button = Node::create(tag, &info(ButtonStyle::Ghost, None))?;
+      button.insert(&cell, None);
+      list.extend([Node::create(0, &Component::Divider)?, button]);
+      cells.push(cell);
+   }
+   Ok(Lines {
+      list,
+      cells,
+      about: None,
+   })
 }
 
 struct Page {
    _mounted: Mounted,
-   shown:    Option<Shown>,
+   entries:  Vec<Entry>,
+   rows:     Vec<Node>,
+   /// Each entry's menu, where the client has them.
+   menus:    Vec<Option<Node>>,
+   /// What holds the permissions on the right.
+   right:    Node,
+   lines:    Lines,
+   /// Whether the rows are a phone's.
+   phone:    bool,
+   picked:   usize,
+   /// Tells the page from one opened after it.
+   serial:   u64,
 }
 
-/// The parts of a permissions dialog that change with the role picked.
-struct Shown {
-   permissions: Permissions,
-   channel:     String,
-   copy:        String,
-   view:        View,
-   roles:       Vec<Node>,
-   heading:     Node,
-   list:        Node,
-   rows:        Vec<Node>,
-   details:     Vec<String>,
-}
+impl Page {
+   fn pick(&mut self, pick: usize) -> Result<(), UiError> {
+      let Some(entry) = self.entries.get(pick).filter(|_| pick != self.picked) else {
+         return Ok(());
+      };
+      let lines = permission_rows(entry, self.phone)?;
+      for at in [self.picked, pick] {
+         self.rows[at].update(&list_row(&self.entries[at], at == pick))?;
+      }
+      for old in std::mem::replace(&mut self.lines, lines).list {
+         self.right.remove(&old);
+      }
+      for line in &self.lines.list {
+         self.right.insert(line, None);
+      }
+      self.picked = pick;
+      Ok(())
+   }
 
-impl Shown {
-   fn pick(&mut self, pick: usize) -> Result<(), String> {
-      let fail = |err: sunbird::plugin::ui::UiError| err.name().to_owned();
-      let view = View::of_pick(pick);
-      if view == self.view || pick >= self.roles.len() {
+   /// Opens what permission `at` does under it, or closes it again.
+   fn explain(&mut self, at: usize) -> Result<(), UiError> {
+      let open = self.lines.about.take();
+      if let Some((was, about)) = &open {
+         self.lines.cells[*was].remove(about);
+      }
+      if open.is_some_and(|(was, _)| was == at) {
          return Ok(());
       }
-      let (rows, details) = list_rows(&self.permissions, view)?;
-      for (at, role) in self.roles.iter().enumerate() {
-         role
-            .update(&role_row(&pick_label(&self.permissions, at), at == pick))
-            .map_err(fail)?;
-      }
-      self
-         .heading
-         .update(&Component::Text(Text {
-            value: subtitle(&self.permissions, view, &self.channel),
-            style: TextStyle::Muted,
-            color: None,
-         }))
-         .map_err(fail)?;
-      for row in self.rows.drain(..) {
-         self.list.remove(&row);
-      }
-      for row in &rows {
-         self.list.insert(row, None);
-      }
-      self.rows = rows;
-      self.details = details;
-      self.view = view;
+      let line = self
+         .entry()
+         .and_then(|entry| entry.lines().into_iter().nth(at));
+      let (Some(line), Some(cell)) = (line, self.lines.cells.get(at)) else {
+         return Ok(());
+      };
+      let about = text(&line.about, TextStyle::Muted)?;
+      cell.insert(&about, None);
+      self.lines.about = Some((at, about));
       Ok(())
+   }
+
+   fn entry(&self) -> Option<&Entry> {
+      self.entries.get(self.picked)
    }
 }
 
@@ -750,8 +1200,11 @@ const SUMMARY_TTL_MS: u64 = 30_000;
 const SUMMARY_LIMIT: usize = 256;
 
 thread_local! {
+   static MENUS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
    static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
-   static ACTION: RefCell<Option<sunbird::plugin::ui::Action>> = const { RefCell::new(None) };
+   static SERIAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+   /// Discord's own descriptions by bit, as it last gave them.
+   static DESCRIPTIONS: RefCell<HashMap<u32, String>> = RefCell::new(HashMap::new());
    static SECTION: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static SUMMARY: RefCell<HashMap<(u64, u64), (String, u64)>> = RefCell::new(HashMap::new());
    static PENDING: RefCell<HashSet<(u64, u64)>> = RefCell::new(HashSet::new());
@@ -765,155 +1218,443 @@ fn stack(gap: Space, align: Align) -> Stack {
    }
 }
 
-/// Opens Discord's dialog for `permissions`: the member's roles listed on
-/// the left (every role together first), and what the pick allows on the
-/// right.
-fn open(title: &str, channel: &str, permissions: Permissions) -> Result<(), String> {
-   let fail = |err: sunbird::plugin::ui::UiError| err.name().to_owned();
-   let root =
-      Node::create(PAGE_TAG, &Component::Row(stack(Space::Lg, Align::Start))).map_err(fail)?;
-   let side =
-      Node::create(0, &Component::Column(stack(Space::Xs, Align::Stretch))).map_err(fail)?;
-   let mut roles = Vec::new();
-   for pick in 0..=permissions.roles.len() + 1 {
-      let tag = ROLE + u32::try_from(pick).map_err(|err| err.to_string())?;
-      let role =
-         Node::create(tag, &role_row(&pick_label(&permissions, pick), pick == 0)).map_err(fail)?;
-      side.insert(&role, None);
-      roles.push(role);
+/// Opens Discord's dialog on `entries`, listed on the left with what the one
+/// picked allows on the right.
+fn open(header: &str, entries: Vec<Entry>) -> Result<(), UiError> {
+   let title = format!("{header} Permissions");
+   if entries.is_empty() {
+      return open_message(&title, "No permissions to display!");
    }
-   // A row around the list keeps it as wide as its longest role.
-   let left = Node::create(0, &Component::Row(stack(Space::None, Align::Start))).map_err(fail)?;
-   left.insert(&side, None);
-   root.insert(&left, None);
-   let right =
-      Node::create(0, &Component::Column(stack(Space::Sm, Align::Stretch))).map_err(fail)?;
-   let heading = colored(
-      &subtitle(&permissions, View::All, channel),
-      TextStyle::Muted,
-      None,
-   )?;
-   right.insert(&heading, None);
-   let list = Node::create(
-      0,
-      &Component::Scroll(Scroll {
-         max_height: Some(460),
-         columns:    1,
-      }),
-   )
-   .map_err(fail)?;
-   let (rows, details) = list_rows(&permissions, View::All)?;
-   for row in &rows {
-      list.insert(row, None);
+   let side = Node::create(0, &Component::Column(stack(Space::None, Align::Stretch)))?;
+   let mut rows = Vec::new();
+   let mut menus = Vec::new();
+   for (at, entry) in (0u32..).zip(&entries) {
+      let button = Node::create(ENTRY + at, &list_row(entry, at == 0))?;
+      button.insert(&entry.row()?, None);
+      let items = entry.menu();
+      let menu = if items.is_empty() {
+         None
+      } else {
+         Node::create_context_menu(0).ok()
+      };
+      if let Some(menu) = &menu {
+         menu.insert(&button, None);
+         for &(item, label, icon) in items {
+            menu.insert(&menu_button(at, item, label, icon)?, None);
+         }
+      }
+      side.insert(menu.as_ref().unwrap_or(&button), None);
+      rows.push(button);
+      menus.push(menu);
    }
-   right.insert(&list, None);
-   root.insert(&right, None);
-   let mounted = dialog(title, None, &root, true)?;
+   // The panes are the page and hold the permissions themselves.
+   let (right, root, phone) = match Node::create_panes(PAGE_TAG, LIST_WIDTH, HEIGHT) {
+      Ok(panes) => {
+         panes.insert(&side, None);
+         (panes, None, false)
+      },
+      Err(_) => {
+         // Phones put the two side by side in the page, which scrolls, where a
+         // row keeps the list as wide as its longest name.
+         let root = Node::create(PAGE_TAG, &Component::Row(stack(Space::Sm, Align::Stretch)))?;
+         let left = Node::create(0, &Component::Row(stack(Space::None, Align::Start)))?;
+         let right = Node::create(0, &Component::Column(stack(Space::Sm, Align::Stretch)))?;
+         left.insert(&side, None);
+         root.insert(&left, None);
+         root.insert(&Node::create(0, &Component::Divider)?, None);
+         root.insert(&right, None);
+         (right, Some(root), true)
+      },
+   };
+   let lines = permission_rows(&entries[0], phone)?;
+   for line in &lines.list {
+      right.insert(line, None);
+   }
+   let mounted = dialog(&title, root.as_ref().unwrap_or(&right), DialogSize::Large)?;
+   SERIAL.set(SERIAL.get() + 1);
    PAGE.set(Some(Page {
       _mounted: mounted,
-      shown:    Some(Shown {
-         copy: copy_text(title, &permissions, channel),
-         permissions,
-         channel: channel.to_owned(),
-         view: View::All,
-         roles,
-         heading,
-         list,
-         rows,
-         details,
-      }),
+      entries,
+      rows,
+      menus,
+      right,
+      lines,
+      phone,
+      picked: 0,
+      serial: SERIAL.get(),
    }));
    Ok(())
 }
 
-/// `root` in Discord's dialog, with Copy (when there is something to copy)
-/// and Close in its footer.
-fn dialog(
-   title: &str,
-   subtitle: Option<String>,
-   root: &Node,
-   copyable: bool,
-) -> Result<Mounted, String> {
-   let fail = |err: sunbird::plugin::ui::UiError| err.name().to_owned();
-   let footer = Node::create(0, &Component::Row(stack(Space::Sm, Align::Center))).map_err(fail)?;
-   let buttons = [
-      (COPY, "Copy", ButtonStyle::Secondary),
-      (CLOSE, "Close", ButtonStyle::Primary),
-   ];
-   for (tag, label, style) in buttons
-      .into_iter()
-      .filter(|(tag, ..)| copyable || *tag != COPY)
-   {
-      let button = Node::create(
-         tag,
-         &Component::Button(Button {
-            label: label.to_owned(),
-            icon: None,
-            style,
-            active: false,
-            disabled: false,
-         }),
-      )
-      .map_err(fail)?;
-      footer.insert(&button, None);
-   }
+/// `root` in Discord's dialog, which closes from its X like Vencord's.
+fn dialog(title: &str, root: &Node, size: DialogSize) -> Result<Mounted, UiError> {
+   let no_buttons = Node::create(0, &Component::Row(stack(Space::None, Align::Center)))?;
    open_dialog(
       &Dialog {
          title: title.to_owned(),
-         subtitle,
-         size: DialogSize::Large,
+         subtitle: None,
+         size,
       },
       root,
-      Some(&footer),
+      Some(&no_buttons),
    )
-   .map_err(fail)
 }
 
-/// Opens a dialog saying why the permissions couldn't be read.
-fn open_error(title: &str, reason: &str) -> Result<(), String> {
+/// Opens a dialog that only says `message`.
+fn open_message(title: &str, message: &str) -> Result<(), UiError> {
    let root = Node::create(
       PAGE_TAG,
-      &Component::Column(stack(Space::Md, Align::Stretch)),
-   )
-   .map_err(|err| err.name().to_owned())?;
-   root.insert(&colored(reason, TextStyle::Body, None)?, None);
-   let mounted = dialog(title, None, &root, false)?;
+      &Component::Column(stack(Space::Md, Align::Center)),
+   )?;
+   root.insert(&text(message, TextStyle::Body)?, None);
+   let mounted = dialog(title, &root, DialogSize::Medium)?;
+   SERIAL.set(SERIAL.get() + 1);
    PAGE.set(Some(Page {
       _mounted: mounted,
-      shown:    None,
+      entries:  Vec::new(),
+      rows:     Vec::new(),
+      menus:    Vec::new(),
+      right:    root,
+      lines:    Lines::default(),
+      phone:    false,
+      picked:   0,
+      serial:   SERIAL.get(),
    }));
    Ok(())
 }
 
-fn author_name(author: &Author) -> String {
-   author
-      .global_name
-      .clone()
-      .unwrap_or_else(|| author.username.clone())
+/// Shows what was read in `guild`, or why it couldn't be, then adds who holds
+/// each role to its menu.
+async fn show(guild: Option<u64>, read: Result<(String, Vec<Entry>), String>) {
+   learn_descriptions();
+   let shown = match read {
+      Ok((header, entries)) => open(&header, entries),
+      Err(reason) => open_message("Permissions", &reason),
+   };
+   if let Err(err) = shown {
+      warn("the dialog did not open", &err);
+      return;
+   }
+   let serial = SERIAL.get();
+   let roles = PAGE.with_borrow(|page| {
+      let page = page.as_ref()?;
+      let roles = page
+         .entries
+         .iter()
+         .zip(&page.menus)
+         .filter_map(|(entry, menu)| {
+            match &entry.who {
+               Who::Role(role) if menu.is_some() && Some(role.id) != guild => Some(role.id),
+               _ => None,
+            }
+         });
+      Some(roles.collect::<HashSet<_>>())
+   });
+   let (Some(guild), Some(roles)) = (guild, roles.filter(|roles| !roles.is_empty())) else {
+      return;
+   };
+   let Ok(held) = role_members(guild, &roles).await else {
+      return;
+   };
+   let added = PAGE.with_borrow(|page| {
+      page
+         .as_ref()
+         .filter(|page| page.serial == serial)
+         .map_or(Ok(()), |page| page.add_members(&held))
+   });
+   if let Err(err) = added {
+      warn("no role members", &err);
+   }
 }
 
-async fn cached_author(message_id: u64) -> Option<Author> {
-   let rows = sql(
-      "SELECT json_extract(CAST(v AS TEXT), '$.author') AS a FROM messages WHERE k LIKE ? LIMIT 1"
-         .to_owned(),
-      vec![format!("%:{}", pad(message_id))],
-   )
-   .await
-   .ok()?;
-   let text = parse_cell_text(&rows, "a")?;
-   let value = Value::parse(&text)?;
-   let id = big(&value.get("id")?);
-   if id == 0 {
-      return None;
+/// Discord's own description of each permission, in the language it shows,
+/// as Vencord's viewer shows them.
+fn learn_descriptions() {
+   let asked = PERMISSIONS
+      .iter()
+      .map(|&(_, _, key, english)| (key.to_owned(), english.to_owned()))
+      .collect::<Vec<_>>();
+   let texts = discord_texts(&asked);
+   DESCRIPTIONS.with_borrow_mut(|known| {
+      for ((bit, ..), text) in PERMISSIONS.iter().zip(texts) {
+         known.insert(*bit, text);
+      }
+   });
+}
+
+fn warn(what: &str, err: &UiError) {
+   write(
+      Level::Warn,
+      &format!("permissions-viewer: {what}: {}", err.name()),
+   );
+}
+
+/// Who holds a role, of the members Discord has loaded.
+#[derive(Default)]
+struct Held {
+   count: usize,
+   /// The first [`NAMED`] of them: their ID, then their name and avatar once
+   /// those are read.
+   named: Vec<(u64, String, String)>,
+}
+
+impl Page {
+   /// A card beside each role's "View Role Members" naming who holds it.
+   fn add_members(&self, held: &HashMap<u64, Held>) -> Result<(), UiError> {
+      for (at, (entry, menu)) in (0u32..).zip(self.entries.iter().zip(&self.menus)) {
+         let (Who::Role(role), Some(menu)) = (&entry.who, menu) else {
+            continue;
+         };
+         let Some(held) = held.get(&role.id) else {
+            continue;
+         };
+         let button = menu_button(at, MenuItem::Members, "View Role Members", "User")?;
+         let line = |value: String, style| text(&value, style);
+         // The role's icon and its name in its color, as Discord's own role
+         // members popout heads its list.
+         let head = Node::create(0, &Component::Row(stack(Space::Xs, Align::Center)))?;
+         if let Some(icon) = role_icon(role)? {
+            head.insert(&icon, None);
+         }
+         head.insert(
+            &Node::create(
+               0,
+               &Component::Text(Text {
+                  value: format!("{} — {}", role.name, held.count),
+                  style: TextStyle::Label,
+                  color: role.color,
+               }),
+            )?,
+            None,
+         );
+         button.insert(&head, None);
+         for (_, name, avatar) in &held.named {
+            let row = Node::create(0, &Component::Row(stack(Space::Sm, Align::Center)))?;
+            row.insert(&image(avatar)?, None);
+            row.insert(&text(name, TextStyle::Body)?, None);
+            button.insert(&row, None);
+         }
+         if let Some(more) = held
+            .count
+            .checked_sub(held.named.len())
+            .filter(|more| *more > 0)
+         {
+            button.insert(&line(format!("and {more} more"), TextStyle::Muted)?, None);
+         }
+         menu.insert(&button, None);
+      }
+      Ok(())
    }
-   Some(Author {
-      id,
-      username: value
-         .get("username")
-         .and_then(|value| value.text())
-         .unwrap_or_default(),
-      global_name: value.get("global_name").and_then(|value| value.text()),
-   })
+}
+
+/// Who in `guild` holds each of `roles`, for those someone loaded does.
+async fn role_members(guild: u64, roles: &HashSet<u64>) -> Result<HashMap<u64, Held>, String> {
+   let rows = sql(
+      "SELECT substr(k, 22) AS u, json_extract(CAST(v AS TEXT), '$.roles') AS r, \
+       json_extract(CAST(v AS TEXT), '$.nick') AS n FROM members WHERE k LIKE ? LIMIT 5000"
+         .to_owned(),
+      vec![format!("{}:%", pad(guild))],
+   )
+   .await?;
+   let words = |cell: Option<&Cell>| {
+      match cell {
+         Some(Cell::Text(text)) => text.clone(),
+         _ => String::new(),
+      }
+   };
+   let mut held = HashMap::<u64, Held>::new();
+   for row in &rows.rows {
+      let user = unpad(&words(row.first()));
+      let has = Value::parse(&words(row.get(1)));
+      for role in has.map(|has| has.items()).unwrap_or_default() {
+         let role = big(&role);
+         if roles.contains(&role) {
+            let held = held.entry(role).or_default();
+            held.count += 1;
+            if held.named.len() < NAMED {
+               held.named.push((user, words(row.get(2)), String::new()));
+            }
+         }
+      }
+   }
+   let wanted = held
+      .values()
+      .flat_map(|held| held.named.iter().map(|(user, ..)| *user))
+      .collect::<HashSet<_>>();
+   let mut people = HashMap::new();
+   for user in wanted {
+      people.insert(user, person(user).await);
+   }
+   for (user, name, avatar) in held.values_mut().flat_map(|held| &mut held.named) {
+      if let Some((username, picture)) = people.get(user) {
+         if name.is_empty() {
+            name.clone_from(username);
+         }
+         avatar.clone_from(picture);
+      }
+   }
+   Ok(held)
+}
+
+async fn guild_row(guild: u64) -> Result<Value, String> {
+   row_value("guilds", &pad(guild))
+      .await?
+      .ok_or_else(|| "This server is not in Discord's cache.".to_owned())
+}
+
+/// Someone's roles in `guild`, highest first, as Vencord's viewer lists them,
+/// then what they add up to in `channel`.
+async fn member_entries(
+   guild: u64,
+   channel: Option<u64>,
+   user: u64,
+) -> Result<(String, Vec<Entry>), String> {
+   let row = guild_row(guild).await?;
+   let (member, total) = match channel {
+      Some(channel) => {
+         let loaded = load(channel, user, now()).await?;
+         (loaded.member, loaded.permissions)
+      },
+      None => {
+         let member = member_row(guild, user).await?;
+         let total = compute(guild, user, &row, &member, None, now());
+         (member, total)
+      },
+   };
+   let held = member
+      .get("roles")
+      .filter(|roles| roles.kind() == Kind::Array)
+      .map(|roles| roles.items().iter().map(big).collect::<HashSet<_>>())
+      .unwrap_or_default();
+   let mut entries = guild_roles(&row)
+      .into_iter()
+      .filter(|role| role.id == guild || held.contains(&role.id))
+      .map(Entry::role)
+      .collect::<Vec<_>>();
+   if owner_of(&row) == Some(user) {
+      entries.push(Entry {
+         who:  Who::Owner,
+         rule: Rule::Grants(u64::MAX),
+      });
+   }
+   entries.push(Entry {
+      who:  Who::Total,
+      rule: Rule::Total(Box::new(total)),
+   });
+   let nick = member
+      .get("nick")
+      .and_then(|nick| nick.text())
+      .filter(|nick| !nick.is_empty());
+   let header = match nick {
+      Some(header) => header,
+      None => person(user).await.0,
+   };
+   Ok((header, entries))
+}
+
+/// The overwrites of `channel`: its roles, highest first, then its members.
+async fn channel_entries(guild: u64, channel: u64) -> Result<(String, Vec<Entry>), String> {
+   let roles = guild_roles(&guild_row(guild).await?);
+   let key = format!("{}:{}", pad(guild), pad(channel));
+   let row = row_value("channels", &key)
+      .await?
+      .ok_or("This channel is not in Discord's cache.")?;
+   let overwrites = overwrites(Some(&row), &key).await;
+   let rule = |item: &Value| {
+      Rule::Overwrite {
+         allow: big_optional(item.get("allow")),
+         deny:  big_optional(item.get("deny")),
+      }
+   };
+   let of = |kind: u64| {
+      overwrites
+         .iter()
+         .filter(move |item| item.get("type").and_then(|kind| kind.unsigned()) == Some(kind))
+         .map(|item| (big_optional(item.get("id")), item))
+         .collect::<Vec<_>>()
+   };
+   let mut entries = Vec::new();
+   let mut by_role = of(0);
+   by_role.sort_by_key(|(id, _)| roles.iter().position(|role| role.id == *id));
+   for (id, item) in by_role {
+      let role = roles.iter().find(|role| role.id == id).cloned();
+      entries.push(Entry {
+         who:  Who::Role(role.unwrap_or_else(|| {
+            Role {
+               id,
+               name: "Unknown Role".to_owned(),
+               ..Role::default()
+            }
+         })),
+         rule: rule(item),
+      });
+   }
+   for (id, item) in of(1) {
+      let (name, avatar) = person(id).await;
+      entries.push(Entry {
+         who:  Who::Member { id, name, avatar },
+         rule: rule(item),
+      });
+   }
+   let name = row.get("name").and_then(|name| name.text());
+   Ok((name.unwrap_or_else(|| "Channel".to_owned()), entries))
+}
+
+async fn server_entries(guild: u64) -> Result<(String, Vec<Entry>), String> {
+   let row = guild_row(guild).await?;
+   let name = row
+      .get("properties")
+      .and_then(|properties| properties.get("name"))
+      .and_then(|name| name.text());
+   let entries = guild_roles(&row).into_iter().map(Entry::role).collect();
+   Ok((name.unwrap_or_else(|| "Server".to_owned()), entries))
+}
+
+/// Someone's username and avatar.
+async fn person(user: u64) -> (String, String) {
+   let row = row_value("users", &pad(user)).await.ok().flatten();
+   let field = |key: &str| {
+      row.as_ref()?
+         .get(key)?
+         .text()
+         .filter(|text| !text.is_empty())
+   };
+   let avatar = field("avatar").map_or_else(
+      || {
+         format!(
+            "https://cdn.discordapp.com/embed/avatars/{}.png",
+            (user >> 22) % 6
+         )
+      },
+      |hash| format!("https://cdn.discordapp.com/avatars/{user}/{hash}.png?size=40"),
+   );
+   (
+      field("username").unwrap_or_else(|| "Unknown User".to_owned()),
+      avatar,
+   )
+}
+
+async fn member_row(guild: u64, user: u64) -> Result<Value, String> {
+   row_value("members", &format!("{}:{}", pad(guild), pad(user)))
+      .await?
+      .ok_or_else(|| {
+         "Discord hasn't loaded this member yet. Open the member list or their profile first."
+            .to_owned()
+      })
+}
+
+/// The overwrites in channel `row`, kept under `key`. Caches from 2.0.101321
+/// have no `channel_overwrites` table and keep them in the channel's row; the
+/// table is for caches that still have one.
+async fn overwrites(row: Option<&Value>, key: &str) -> Vec<Value> {
+   let kept = match row.and_then(|row| row.get("permission_overwrites")) {
+      Some(overwrites) => Some(overwrites),
+      None => row_value("channel_overwrites", key).await.ok().flatten(),
+   };
+   kept
+      .filter(|value| value.kind() == Kind::Array)
+      .map(|value| value.items())
+      .unwrap_or_default()
 }
 
 async fn load(channel_id: u64, user_id: u64, now_ms: u64) -> Result<Loaded, String> {
@@ -934,14 +1675,8 @@ async fn load(channel_id: u64, user_id: u64, now_ms: u64) -> Result<Loaded, Stri
       ..parsed
    };
 
-   let guild = row_value("guilds", &pad(guild_id))
-      .await?
-      .ok_or("This server is not in Phoenix's cache.")?;
-   let member = row_value("members", &format!("{}:{}", pad(guild_id), pad(user_id)))
-      .await?
-      .ok_or(
-         "This member is not in Phoenix's cache yet. Open the member list or their profile first.",
-      )?;
+   let guild = guild_row(guild_id).await?;
+   let member = member_row(guild_id, user_id).await?;
 
    let source = if THREADS.contains(&channel_value.r#type.unwrap_or(0)) {
       channel_value.parent_id.unwrap_or(channel_id)
@@ -955,15 +1690,7 @@ async fn load(channel_id: u64, user_id: u64, now_ms: u64) -> Result<Loaded, Stri
    } else {
       row_value("channels", &key).await?
    };
-   // Caches from 2.0.101321 have no `channel_overwrites` table and keep them
-   // in the channel's row; the table is for caches that still have one.
-   let overwrites = match row.and_then(|row| row.get("permission_overwrites")) {
-      Some(overwrites) => Some(overwrites),
-      None => row_value("channel_overwrites", &key).await.ok().flatten(),
-   }
-   .filter(|value| value.kind() == sunbird::plugin::json::Kind::Array)
-   .map(|value| value.items())
-   .unwrap_or_default();
+   let overwrites = overwrites(row.as_ref(), &key).await;
 
    let permissions = compute(
       guild_id,
@@ -975,25 +1702,14 @@ async fn load(channel_id: u64, user_id: u64, now_ms: u64) -> Result<Loaded, Stri
    );
 
    Ok(Loaded {
-      channel: channel_value,
       member,
       permissions,
    })
 }
 
 struct Loaded {
-   channel:     Channel,
    member:      Value,
    permissions: Permissions,
-}
-
-fn member_name(member: &Value, author: &Author) -> String {
-   member
-      .get("nick")
-      .and_then(|nick| nick.text())
-      .filter(|nick| !nick.is_empty())
-      .or_else(|| author.global_name.clone().filter(|name| !name.is_empty()))
-      .unwrap_or_else(|| author.username.clone())
 }
 
 fn profile_text(permissions: &Permissions) -> String {
@@ -1027,128 +1743,111 @@ struct PermissionsViewer;
 
 #[sunbird_sdk::plugin(
    grants: [gateway],
-   description: "Shows someone's roles and permissions on a server and in a channel",
-   version: "1.0.3",
+   description: "View the permissions a user or channel has, and the roles of a server",
+   version: "1.1.0",
    author: "yuax",
 )]
 impl Plugin for PermissionsViewer {
    async fn init() -> Result<(), String> {
-      let action = add_message_action(PAGE_TAG, &MessageAction {
-         row:         Choice {
-            label:  "View Permissions".to_owned(),
-            icon:   Some(Icon::Mana("PaperLock".to_owned())),
-            danger: false,
-         },
-         priority:    0,
-         conditional: false,
-         children:    vec![],
-      })
-      .map_err(|err| err.name())?;
-      ACTION.set(Some(action));
+      let row = |icon, conditional| {
+         MessageAction {
+            row: Choice {
+               label: "View Permissions".to_owned(),
+               icon,
+               danger: false,
+            },
+            priority: 0,
+            conditional,
+            children: Vec::new(),
+         }
+      };
+      let places = [
+         (MenuTarget::User, MenuRow::Roles),
+         (MenuTarget::Channel, MenuRow::Mute),
+         (MenuTarget::Guild, MenuRow::Privacy),
+      ];
+      let phone = matches!(running_on(), Platform::Android | Platform::Ios);
+      let mut menus = Vec::new();
+      for (target, beside) in places {
+         // Only in servers, which the open one tells for people and channels.
+         let server = target == MenuTarget::Guild;
+         // Drawn under the server's name and in a phone's channel menu, where
+         // every row has an icon.
+         let icon = (server || phone).then(|| Icon::Mana("Shield".to_owned()));
+         let Ok(menu) = add_menu_action(PAGE_TAG, target, &row(icon, !server)) else {
+            continue;
+         };
+         if !phone && let Err(err) = menu.place(MenuSide::With, beside.name()) {
+            write(
+               Level::Warn,
+               &format!(
+                  "permissions-viewer: the menu row stays last: {}",
+                  err.name()
+               ),
+            );
+         }
+         menus.push(menu);
+      }
+      MENUS.set(menus);
       let section = add_profile_section(SECTION_TAG, "Permissions", 0).map_err(|err| err.name())?;
       SECTION.set(Some(section));
       Ok(())
    }
 
+   fn menu_action_visible(_tag: u32, _target: MenuTarget, _id: u64) -> bool {
+      current_place().guild.is_some()
+   }
+
+   async fn menu_action(_tag: u32, _child: Option<u32>, target: MenuTarget, id: u64) {
+      let here = current_place();
+      let read = match (target, here.guild) {
+         (MenuTarget::Guild, _) => server_entries(id).await,
+         (_, None) => Err("Permissions only exist in servers.".to_owned()),
+         (MenuTarget::User, Some(guild)) => member_entries(guild, here.channel, id).await,
+         (MenuTarget::Channel, Some(guild)) => channel_entries(guild, id).await,
+      };
+      let guild = match target {
+         MenuTarget::Guild => Some(id),
+         _ => here.guild,
+      };
+      show(guild, read).await;
+   }
+
    async fn ui_event(tag: u32, event: Event, _place: Place) {
       match (tag, event) {
-         (CLOSE, Event::Press) | (PAGE_TAG, Event::Dismissed) => {
+         (PAGE_TAG, Event::Dismissed) => {
             PAGE.take();
          },
-         (COPY, Event::Press) => {
+         (MENU.., Event::Press) => {
             PAGE.with_borrow(|page| {
-               if let Some(shown) = page.as_ref().and_then(|page| page.shown.as_ref()) {
-                  copy(&shown.copy);
-                  toast("Copied permissions");
+               let at = usize::try_from((tag - MENU) / 4).unwrap_or(usize::MAX);
+               if let Some(entry) = page.as_ref().and_then(|page| page.entries.get(at)) {
+                  entry.run((tag - MENU) % 4);
                }
             });
          },
+         // Desktop shows this on hover.
          (INFO.., Event::Press) => {
-            PAGE.with_borrow(|page| {
-               if let Some(shown) = page.as_ref().and_then(|page| page.shown.as_ref())
-                  && let Some(detail) = shown.details.get((tag - INFO) as usize)
+            PAGE.with_borrow_mut(|page| {
+               let at = usize::try_from(tag - INFO).unwrap_or(usize::MAX);
+               if let Some(page) = page.as_mut().filter(|page| page.phone)
+                  && let Err(err) = page.explain(at)
                {
-                  toast(detail);
+                  warn("the description did not open", &err);
                }
             });
          },
-         (ROLE.., Event::Press) => {
+         (ENTRY.., Event::Press) => {
             PAGE.with_borrow_mut(|page| {
-               if let Some(shown) = page.as_mut().and_then(|page| page.shown.as_mut())
-                  && let Err(err) = shown.pick((tag - ROLE) as usize)
+               let at = usize::try_from(tag - ENTRY).unwrap_or(usize::MAX);
+               if let Some(page) = page
+                  && let Err(err) = page.pick(at)
                {
-                  write(Level::Warn, &format!("permissions-viewer: {err}"));
+                  warn("the list did not change", &err);
                }
             });
          },
          _ => {},
-      }
-   }
-
-   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
-      let Some(channel_id) = current_place().channel else {
-         toast("This message is not cached");
-         return;
-      };
-      let author = match message.author() {
-         Some(author) => {
-            let username = author.username().unwrap_or_default();
-            let global_name = message
-               .json()
-               .get("author")
-               .and_then(|author| author.get("global_name"))
-               .and_then(|global_name| global_name.text());
-            Some(Author {
-               id: author.id().unwrap_or(0),
-               username,
-               global_name,
-            })
-            .filter(|author| author.id != 0)
-         },
-         None => None,
-      };
-      let author = match author {
-         Some(author) => author,
-         None => {
-            match message.id() {
-               Some(id) => {
-                  match cached_author(id).await {
-                     Some(author) => author,
-                     None => {
-                        toast("This message is not cached");
-                        return;
-                     },
-                  }
-               },
-               None => {
-                  toast("This message is not cached");
-                  return;
-               },
-            }
-         },
-      };
-
-      match load(channel_id, author.id, now()).await {
-         Ok(loaded) => {
-            let name = member_name(&loaded.member, &author);
-            let title = format!("{name} Permissions");
-            let channel = loaded.channel.name.as_deref().unwrap_or("channel");
-            if let Err(err) = open(&title, channel, loaded.permissions) {
-               write(
-                  Level::Warn,
-                  &format!("permissions-viewer: open page failed: {err}"),
-               );
-            }
-         },
-         Err(reason) => {
-            let title = format!("{} Permissions", author_name(&author));
-            if let Err(err) = open_error(&title, &reason) {
-               write(
-                  Level::Warn,
-                  &format!("permissions-viewer: open page failed: {err}"),
-               );
-            }
-         },
       }
    }
 
