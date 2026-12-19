@@ -142,16 +142,6 @@
       "crc32": 3378765941
     },
     {
-      "description": "Tints chat messages with the author's highest colored role",
-      "version": "0.1.0",
-      "author": "403Denied, KingFish, lewisakura, AutumnVN, Kyuuhachi, jamesbt365 (Vencord)",
-      "min-sunbird": "2026.12.15.0340",
-      "name": "role-color-messages",
-      "format": "wasm",
-      "sha256": "cdbf27ba96cb37be53d611b9d36fad1a8dfea9e705890451232fb8da26871386",
-      "crc32": 3378765941
-    },
-    {
       "description": "Right-click a server for Server Info, friends, blocked and ignored users. Optionally show details on hover.",
       "version": "1.0.6",
       "author": "TheKingOppaiDragon",
