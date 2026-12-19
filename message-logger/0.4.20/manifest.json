@@ -1,0 +1,9 @@
+{
+  "description": "Keeps deleted messages and edit history",
+  "version": "0.4.20",
+  "author": "amaanq",
+  "name": "message-logger",
+  "format": "wasm",
+  "sha256": "c714ad438e90b32993dee91b39f234cd9581b8308cd32c46e43d399bbd347f0d",
+  "crc32": 3457612714
+}
