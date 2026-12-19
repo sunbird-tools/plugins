@@ -1,0 +1,17 @@
+{
+  "description": "Always show all message buttons no matter if you are holding the shift key or not",
+  "version": "0.1.0",
+  "author": "Nuckyz (Vencord)",
+  "platform": [
+    "macos-arm64"
+  ],
+  "warning": "Downloads and runs native code inside Discord to show the message buttons Shift shows",
+  "min-sunbird": "2026.12.06.2239",
+  "name": "show-all-message-buttons",
+  "format": "wasm",
+  "sha256": "6e72d679e42e0fa8cc38af2b9657a8e052d2ea56ae0f5140be598947674e462d",
+  "crc32": 4040462559,
+  "native": {
+    "show-all-message-buttons-macos-arm64.dylib": "781aca3c7b9fe988471ed610fac904befc5eb007c7fd655893595c30f2f6e622"
+  }
+}
