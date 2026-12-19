@@ -1,0 +1,10 @@
+{
+  "description": "Tints chat messages with the author's highest colored role",
+  "version": "0.1.0",
+  "author": "403Denied, KingFish, lewisakura, AutumnVN, Kyuuhachi, jamesbt365 (Vencord)",
+  "min-sunbird": "2026.12.15.0340",
+  "name": "role-color-everywhere",
+  "format": "wasm",
+  "sha256": "cdbf27ba96cb37be53d611b9d36fad1a8dfea9e705890451232fb8da26871386",
+  "crc32": 3378765941
+}
