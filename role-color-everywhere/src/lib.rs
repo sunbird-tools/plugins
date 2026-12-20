@@ -1,0 +1,375 @@
+//! The message body takes a share of the author's highest colored role on
+//! desktop. Phones only have a solid tint for the author and all text spans.
+
+use std::{
+   cell::RefCell,
+   collections::{
+      HashMap,
+      HashSet,
+   },
+};
+
+use sunbird::plugin::{
+   gateway::{
+      Filter,
+      Payload,
+      Subscription,
+      subscribe,
+   },
+   host::{
+      defer,
+      running_on,
+      sleep,
+   },
+   json::Value,
+   settings,
+   stores::{
+      Cell,
+      find_message,
+      sql,
+   },
+   types::Platform,
+   ui::{
+      Decorator,
+      Rendered,
+      decorate,
+   },
+};
+use sunbird_sdk::{
+   Decoration,
+   Event,
+};
+
+#[derive(sunbird_sdk::Settings)]
+struct Options {
+   #[setting(
+      key = "colorChatMessages",
+      title = "Color chat messages",
+      description = "Tint message text with the author's highest colored role",
+      default = true
+   )]
+   enabled:    bool,
+   #[setting(
+      key = "messageSaturation",
+      title = "Message saturation",
+      description = "Share of the role color, from 0 to 100",
+      default = 30.0
+   )]
+   saturation: f64,
+}
+
+#[derive(Clone, Copy, sunbird_sdk::Tag)]
+enum Hook {
+   Tint,
+   Lookup,
+   Refresh,
+}
+
+#[derive(Default)]
+struct Cache {
+   channels: HashMap<u64, u64>,
+   members:  HashMap<(u64, u64), u32>,
+   colors:   HashMap<u64, HashMap<u64, (i64, u32)>>,
+}
+
+#[derive(Default)]
+struct State {
+   decorator:     Option<Decorator>,
+   subscriptions: Vec<Subscription>,
+   share:         u32,
+   messages:      HashMap<u64, u32>,
+   pending:       HashSet<u64>,
+   working:       bool,
+   refreshing:    bool,
+   generation:    u64,
+}
+
+thread_local! {
+   static STATE: RefCell<State> = RefCell::default();
+}
+
+// Android's SQLite may lack the JSON functions. Only read the selected rows.
+async fn row(query: &str, key: String) -> Option<String> {
+   let rows = sql(query.to_owned(), vec![key]).await.ok()?;
+   match rows.rows.into_iter().next()?.into_iter().next()? {
+      Cell::Text(value) => Some(value),
+      _ => None,
+   }
+}
+
+async fn roles(query: &str, key: String) -> Option<Value> {
+   Value::parse(&row(query, key).await?)?.get("roles")
+}
+
+fn color(role: &Value) -> Option<u32> {
+   let rgb = |value: Value| {
+      u32::try_from(value.unsigned()?)
+         .ok()
+         .filter(|n| (1..=0xFF_FFFF).contains(n))
+   };
+   role
+      .get("colors")
+      .and_then(|colors| colors.get("primary_color"))
+      .and_then(rgb)
+      .or_else(|| role.get("color").and_then(rgb))
+}
+
+impl Cache {
+   async fn lookup(&mut self, id: u64) -> Option<u32> {
+      let message = find_message(id).await?;
+      if mobile()
+         && message
+            .content()
+            .is_some_and(|s| s.contains("||") || s.contains("<@"))
+      {
+         // A phone tint would replace the colors of these spans, too.
+         return Some(0);
+      }
+      let author = message.author()?.id()?;
+      let guild = if let Some(guild) = message.guild() {
+         guild
+      } else {
+         let channel = message.channel()?;
+         if let Some(&guild) = self.channels.get(&channel) {
+            guild
+         } else {
+            let key = row(
+               "SELECT k FROM channels WHERE k LIKE ? LIMIT 1",
+               format!("%:{channel:020}"),
+            )
+            .await?;
+            let guild = key.split_once(':')?.0.parse().ok()?;
+            self.channels.insert(channel, guild);
+            guild
+         }
+      };
+      if guild == 0 {
+         return Some(0);
+      }
+      if let Some(&color) = self.members.get(&(guild, author)) {
+         return Some(color);
+      }
+      let member = roles(
+         "SELECT CAST(v AS TEXT) FROM members WHERE k = ?",
+         format!("{guild:020}:{author:020}"),
+      )
+      .await
+      .or_else(|| message.json().get("member")?.get("roles"))?;
+      if let std::collections::hash_map::Entry::Vacant(slot) = self.colors.entry(guild) {
+         let roles = roles(
+            "SELECT CAST(v AS TEXT) FROM guilds WHERE k = ?",
+            format!("{guild:020}"),
+         )
+         .await?;
+         let mut items = roles.items();
+         if items.is_empty() {
+            items.extend(roles.entries().into_iter().map(|(_, role)| role));
+         }
+         slot.insert(
+            items
+               .iter()
+               .filter_map(|role| {
+                  Some((
+                     role.get("id")?.unsigned()?,
+                     (role.get("position")?.integer()?, color(role)?),
+                  ))
+               })
+               .collect(),
+         );
+      }
+      let colors = self.colors.get(&guild)?;
+      let top = member
+         .items()
+         .iter()
+         .filter_map(|id| {
+            let id = id.unsigned()?;
+            let &(position, rgb) = colors.get(&id)?;
+            Some((position, std::cmp::Reverse(id), rgb))
+         })
+         .max()
+         .map_or(0, |(_, _, rgb)| rgb);
+      self.members.insert((guild, author), top);
+      Some(top)
+   }
+}
+
+fn mobile() -> bool {
+   matches!(running_on(), Platform::Android | Platform::Ios)
+}
+
+fn share(options: &Options) -> u32 {
+   if !options.enabled {
+      0
+   } else if mobile() {
+      255
+   } else {
+      (options.saturation.clamp(0.0, 100.0) * 255.0 / 100.0).round() as u32
+   }
+}
+
+fn reset() {
+   STATE.with_borrow_mut(|state| {
+      state.generation = state.generation.wrapping_add(1);
+      state.messages.clear();
+      state.pending.clear();
+      state.working = false;
+      state.refreshing = false;
+      if let Some(decorator) = &state.decorator {
+         decorator.invalidate(None);
+      }
+   });
+}
+
+// Resolve a screen together. Role and member rows only live for this batch.
+async fn resolve(generation: u64) {
+   sleep(25).await;
+   let mut cache = Cache::default();
+   let mut retry = Vec::new();
+   for pass in 0..2 {
+      let batch = if pass == 0 {
+         STATE.with_borrow_mut(|state| {
+            if state.generation != generation {
+               return Vec::new();
+            }
+            state.working = false;
+            state.pending.drain().collect()
+         })
+      } else {
+         if retry.is_empty() {
+            break;
+         }
+         // Phoenix writes new messages and their members to disk later.
+         sleep(6000).await;
+         cache = Cache::default();
+         std::mem::take(&mut retry)
+      };
+      for id in batch {
+         if STATE.with_borrow(|state| state.generation != generation) {
+            return;
+         }
+         let color = cache.lookup(id).await;
+         if color.is_none() && pass == 0 {
+            retry.push(id);
+            continue;
+         }
+         STATE.with_borrow_mut(|state| {
+            if state.generation != generation {
+               return;
+            }
+            let color = color.unwrap_or(0);
+            if state.messages.len() >= 2048 {
+               state.messages.clear();
+            }
+            state.messages.insert(id, color);
+            if color != 0
+               && let Some(decorator) = &state.decorator
+            {
+               decorator.invalidate(Some(id));
+            }
+         });
+      }
+   }
+}
+
+struct RoleColorMessages;
+
+#[sunbird_sdk::plugin(
+   tags: Hook,
+   settings: Options,
+   grants: [gateway],
+   description: "Tints chat messages with the author's highest colored role",
+   version: "0.1.0",
+   author: "403Denied, KingFish, lewisakura, AutumnVN, Kyuuhachi, jamesbt365 (Vencord)",
+   min_sunbird: "2026.12.15.0340",
+)]
+impl Plugin for RoleColorMessages {
+   async fn init() -> Result<(), String> {
+      let place = if mobile() {
+         settings::define(&[settings::Spec {
+            key:         "colorChatMessages".to_owned(),
+            title:       "Color chat messages".to_owned(),
+            description: Some(
+               "Use a solid role color for author and text. Skip spoilers and mentions.".to_owned(),
+            ),
+            kind:        settings::Kind::Switch(settings::SwitchSpec {
+               default: true,
+               holds:   None,
+            }),
+         }]);
+         Decoration::MessageContent
+      } else {
+         Decoration::MessageText
+      };
+      let decorator = decorate(Hook::Tint.into(), place.name(), -100)?;
+      let all = Filter {
+         author:  None,
+         channel: None,
+         guild:   None,
+      };
+      let subscriptions = [
+         Event::GuildMemberUpdate.name(),
+         "GUILD_ROLE_CREATE",
+         "GUILD_ROLE_UPDATE",
+         "GUILD_ROLE_DELETE",
+      ]
+      .into_iter()
+      .filter_map(|event| subscribe(Hook::Refresh.into(), event, all).ok())
+      .collect();
+      STATE.with_borrow_mut(|state| {
+         state.share = share(&Options::load());
+         state.decorator = Some(decorator);
+         state.subscriptions = subscriptions;
+      });
+      Ok(())
+   }
+
+   async fn setting_changed(_key: OptionsKey, options: Options) {
+      STATE.with_borrow_mut(|state| state.share = share(&options));
+      reset();
+   }
+
+   async fn account_switched(_user: u64) {
+      reset();
+   }
+
+   async fn gateway_event(_tag: Hook, _payload: &Payload) {
+      STATE.with_borrow_mut(|state| {
+         if !state.refreshing && !state.messages.is_empty() {
+            state.refreshing = true;
+            defer(Hook::Refresh.into(), state.generation);
+         }
+      });
+   }
+
+   async fn deferred(tag: Hook, generation: u64) {
+      match tag {
+         Hook::Lookup => resolve(generation).await,
+         Hook::Refresh => {
+            sleep(6000).await;
+            if STATE.with_borrow(|state| state.generation == generation) {
+               reset();
+            }
+         },
+         Hook::Tint => {},
+      }
+   }
+
+   fn render(_tag: Hook, id: u64) -> Option<Rendered> {
+      STATE.with_borrow_mut(|state| {
+         if state.share == 0 {
+            return None;
+         }
+         if let Some(&rgb) = state.messages.get(&id) {
+            return (rgb != 0).then_some(Rendered {
+               pieces: Vec::new(),
+               tint:   Some((state.share << 24) | rgb),
+            });
+         }
+         if state.pending.len() < 2048 && state.pending.insert(id) && !state.working {
+            state.working = true;
+            defer(Hook::Lookup.into(), state.generation);
+         }
+         None
+      })
+   }
+}

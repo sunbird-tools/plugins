@@ -201,6 +201,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "role-color-everywhere"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.4",
+]
+
+[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -264,6 +271,13 @@ dependencies = [
 
 [[package]]
 name = "shader-background"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.4",
+]
+
+[[package]]
+name = "show-all-message-buttons"
 version = "0.1.0"
 dependencies = [
  "sunbird-sdk 0.8.4",

@@ -1,553 +1,347 @@
-//! Role icons in role mentions, and avatars in user mentions.
-//!
-//! Phoenix lays a message's mentions out as text with inline boxes: each box is
-//! a 0x98-byte item that a mention pushes into its text element. With Discord's
-//! "Show role colors next to names", a role mention pushes a `role-mention-dot`
-//! box, a quad in the role's color. This hooks the push and, for a role with an
-//! icon, turns that dot into an image box showing the icon, the way channel
-//! mentions show a server's icon.
-//!
-//! An inline box, as far as it matters here:
-//!
-//! - `0x00`: what it shows, `5` an image whose source is the string at `0x08`
-//!   (a URL, or a path to one of Discord's own assets), `9` a quad in the color
-//!   at `0x0c`
-//! - `0x08`: the string, a tag byte (`0x18` for a `&'static str`), pointer at
-//!   `0x10`, length at `0x18`
-//! - `0x38`: an optional label, tag byte `0xff` for none
-//! - `0x50`: the element id, tagged like the string at `0x08`
-//! - `0x68`: where in the text it sits
-//! - `0x70`: an optional background color, `0` for none
-//! - `0x84`: its size
-//! - `0x88`: the gap after it
-//! - `0x8c`: how far it's raised
-//! - `0x94`: its corner radius
-
+//! Inline images go through the same constructor and box insertion as
+//! Phoenix's channel mentions. The host owns every image it builds.
 use std::{
-   cell::Cell,
    collections::HashMap,
+   ffi::c_void,
+   mem::{
+      MaybeUninit,
+      transmute,
+   },
    sync::{
       OnceLock,
       PoisonError,
       RwLock,
       atomic::{
+         AtomicPtr,
          AtomicU64,
          Ordering,
       },
    },
 };
 
-use crate::{
-   locate::Found,
-   stub::Context,
-};
+use crate::locate::Found;
 
-/// What the mention's frame holds at the join: its text element, 0xa8 bytes.
-const ELEMENT_SIZE: usize = 0xA8;
-
-const DOT_ID: &[u8] = b"role-mention-dot";
-const ICON_ID: &str = "role-mention-icon";
-const AVATAR_ID: &str = "user-mention-avatar";
-/// A mention's kind, at 0x10 in it.
-const USER_MENTION: u64 = 6;
-const ROLE_MENTION: u64 = 7;
-/// A hash for the role icon URL Phoenix builds for an avatar: long enough that
-/// the avatar's URL fits in its place.
-const PLACEHOLDER_HASH: &str = "00000000000000000000000000000000";
-const NONE: u8 = 0xFF;
-const STATIC_STR: u8 = 0x18;
-const LOADED_IMAGE: u64 = 4;
-const QUAD: u64 = 9;
 const SIZE: f32 = 16.0;
-
-static AVATARS_DRAWN: AtomicU64 = AtomicU64::new(0);
-
-/// Where [`locate`] found everything, once `install` has.
-static FOUND: OnceLock<Found> = OnceLock::new();
-static SWAPPED: AtomicU64 = AtomicU64::new(0);
-static SEEN: AtomicU64 = AtomicU64::new(0);
-static LAST_ROLE: AtomicU64 = AtomicU64::new(0);
-
-thread_local! {
-   /// Whether the mention being built pushed its dot, which the join reads:
-   /// Discord reaches the join by several paths that skip the dot.
-   static DOT_PUSHED: Cell<bool> = const { Cell::new(false) };
-}
+const DOT: &str = "role-mention-dot";
 
 #[derive(Clone, Copy)]
-enum Icon {
-   /// An uploaded icon: its hash, and its URL.
-   Image {
-      hash: &'static str,
-      url:  &'static str,
-   },
-   /// A unicode emoji, which Phoenix draws from its own emoji images.
+enum Source {
+   Url(&'static str),
    Emoji(&'static str),
 }
 
-/// Each role's icon. The strings live as long as the process: Phoenix keeps
-/// what it's given, and a `&'static str` is a string it never frees.
-static ICONS: RwLock<Option<HashMap<u64, Icon>>> = RwLock::new(None);
-/// Each user's avatar: the hash Phoenix builds a URL with, and the URL that
-/// replaces it.
-static AVATARS: RwLock<Option<HashMap<u64, (&'static str, &'static str)>>> = RwLock::new(None);
-/// Every string handed out, so one sent again reuses its string instead of
-/// leaking another.
-static STRINGS: RwLock<Option<HashMap<String, &'static str>>> = RwLock::new(None);
-
-/// Hooks what `found` names. A reload finds the same code again, so the first
-/// `found` stays.
-pub fn install(found: Found) -> Result<(), String> {
-   let found = *FOUND.get_or_init(|| found);
-   crate::hook(1, found.server_icon_url, on_server_icon_url)?;
-   crate::hook(0, found.push, on_push)?;
-   crate::hook(2, found.join, on_join)
+#[derive(Default)]
+struct Sources {
+   roles:   HashMap<u64, Source>,
+   avatars: HashMap<u64, Source>,
+   // Inline labels can outlive a plugin reload. Only intern validated names.
+   strings: std::collections::HashSet<&'static str>,
 }
 
-/// Replaces the table with `"role:hash,..."`. Returns how many it took.
-pub fn set_icons(text: &str) -> usize {
-   let mut strings = STRINGS.write().unwrap_or_else(PoisonError::into_inner);
-   let strings = strings.get_or_insert_with(HashMap::new);
-   let mut keep = |text: String| {
-      *strings
-         .entry(text.clone())
-         .or_insert_with(|| Box::leak(text.into_boxed_str()))
-   };
-   let mut icons = HashMap::new();
-   for entry in text.split(',') {
-      let Some((id, hash)) = entry.split_once(':') else {
-         continue;
-      };
-      let Ok(id) = id.parse::<u64>() else {
-         continue;
-      };
-      if let Some(hex) = hash.strip_prefix('u') {
-         let bytes: Option<Vec<u8>> = (0..hex.len() / 2)
-            .map(|i| {
-               hex.get(i * 2..i * 2 + 2)
-                  .and_then(|b| u8::from_str_radix(b, 16).ok())
-            })
-            .collect();
-         if let Some(emoji) = bytes
-            .and_then(|b| String::from_utf8(b).ok())
-            .filter(|e| !e.is_empty() && e.len() <= 64)
-         {
-            icons.insert(id, Icon::Emoji(keep(emoji)));
-         }
-         continue;
+impl Sources {
+   fn keep(&mut self, text: String) -> &'static str {
+      if let Some(&old) = self.strings.get(text.as_str()) {
+         return old;
       }
-      if hash.is_empty() || !hash.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
-         continue;
-      }
-      let url = keep(format!(
-         "https://cdn.discordapp.com/role-icons/{id}/{hash}.webp?size=64&quality=lossless"
-      ));
-      icons.insert(id, Icon::Image {
-         hash: keep(hash.to_owned()),
-         url,
-      });
+      let value: &'static str = Box::leak(text.into_boxed_str());
+      self.strings.insert(value);
+      value
    }
-   let count = icons.len();
-   *ICONS.write().unwrap_or_else(PoisonError::into_inner) = Some(icons);
-   count
-}
 
-/// Adds `"user:hash,..."` to the avatars, an empty hash for a default avatar.
-/// Returns how many it took.
-pub fn set_avatars(text: &str) -> usize {
-   let mut strings = STRINGS.write().unwrap_or_else(PoisonError::into_inner);
-   let strings = strings.get_or_insert_with(HashMap::new);
-   let mut keep = |text: String| {
-      *strings
-         .entry(text.clone())
-         .or_insert_with(|| Box::leak(text.into_boxed_str()))
-   };
-   let mut avatars = AVATARS.write().unwrap_or_else(PoisonError::into_inner);
-   let avatars = avatars.get_or_insert_with(HashMap::new);
-   let mut count = 0;
-   for entry in text.split(',') {
-      let Some((id, hash)) = entry.split_once(':') else {
-         continue;
-      };
-      let Ok(id) = id.parse::<u64>() else {
-         continue;
-      };
-      if hash.len() > 64 || !hash.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
-         continue;
+   fn update(&mut self, text: &str, roles: bool) -> usize {
+      if roles {
+         self.roles.clear();
       }
-      let (hash, url) = if hash.is_empty() {
-         (
-            PLACEHOLDER_HASH,
-            format!(
-               "https://cdn.discordapp.com/embed/avatars/{}.png",
-               (id >> 22) % 6
-            ),
-         )
-      } else {
-         let placeholder = if hash.len() < PLACEHOLDER_HASH.len() {
-            PLACEHOLDER_HASH
-         } else {
-            hash
+      let mut count = 0;
+      for entry in text.split(',') {
+         let Some((id, hash)) = entry.split_once(':') else {
+            continue;
          };
-         (
-            placeholder,
-            format!("https://cdn.discordapp.com/avatars/{id}/{hash}.webp?size=64"),
-         )
-      };
-      avatars.insert(id, (keep(hash.to_owned()), keep(url)));
-      count += 1;
-   }
-   count
-}
-
-fn avatar(user: u64) -> Option<(&'static str, &'static str)> {
-   AVATARS
-      .read()
-      .unwrap_or_else(PoisonError::into_inner)
-      .as_ref()
-      .and_then(|avatars| avatars.get(&user).copied())
-}
-
-fn icon(role: u64) -> Option<Icon> {
-   ICONS
-      .read()
-      .unwrap_or_else(PoisonError::into_inner)
-      .as_ref()
-      .and_then(|icons| icons.get(&role).copied())
-}
-
-/// The server icon URL builder, asked for one of the images this library made:
-/// for a role, builds the role icon's URL instead, from the same arguments. For
-/// a user, builds that, then writes the avatar's URL, which is shorter, over it
-/// and returns.
-fn on_server_icon_url(ctx: &mut Context) {
-   let Some(found) = FOUND.get() else {
-      return;
-   };
-   if matches!(icon(ctx.x[1]), Some(Icon::Image { .. })) {
-      ctx.jump = found.role_icon_url as u64;
-      return;
-   }
-   let Some((_, url)) = avatar(ctx.x[1]) else {
-      return;
-   };
-   let out = ctx.x[8] as *mut usize;
-   // SAFETY: the builder's own arguments, passed on as it got them; it writes
-   // its result to `x8`, which the caller made room for.
-   unsafe { call_url(found.role_icon_url, &ctx.x) };
-   // The result holds the URL as a pointer and length among its first words:
-   // overwrite it. SAFETY: the result just written, read only where it points
-   // at the URL it built.
-   unsafe {
-      for at in 0..3 {
-         let (ptr, len) = (out.add(at).read(), out.add(at + 1).read());
-         if ptr < 0x1_0000 || len < url.len() || len > 512 {
-            continue;
+         let Ok(id) = id.parse::<u64>() else { continue };
+         let source = if roles && hash.starts_with('u') {
+            let hex = &hash.as_bytes()[1..];
+            if hex.is_empty() || hex.len() > 128 || !hex.len().is_multiple_of(2) {
+               continue;
+            }
+            let Some(bytes) = hex
+               .as_chunks::<2>()
+               .0
+               .iter()
+               .map(|b| u8::from_str_radix(str::from_utf8(b).ok()?, 16).ok())
+               .collect::<Option<Vec<_>>>()
+            else {
+               continue;
+            };
+            let Ok(emoji) = String::from_utf8(bytes) else {
+               continue;
+            };
+            Source::Emoji(self.keep(emoji))
+         } else {
+            let url = if !roles && (hash.is_empty() || hash.starts_with('#')) {
+               let index = hash
+                  .strip_prefix('#')
+                  .and_then(|n| n.parse::<u64>().ok())
+                  .filter(|&n| n != 0)
+                  .map_or((id >> 22) % 6, |n| n % 5);
+               format!("https://cdn.discordapp.com/embed/avatars/{index}.png")
+            } else {
+               if hash.is_empty()
+                  || hash.len() > 64
+                  || !hash.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+               {
+                  continue;
+               }
+               let path = if roles { "role-icons" } else { "avatars" };
+               format!("https://cdn.discordapp.com/{path}/{id}/{hash}.webp?size=64")
+            };
+            Source::Url(self.keep(url))
+         };
+         if roles {
+            self.roles.insert(id, source);
+         } else {
+            self.avatars.insert(id, source);
          }
-         if std::slice::from_raw_parts(ptr as *const u8, 8) != b"https://" {
-            continue;
-         }
-         std::ptr::copy_nonoverlapping(url.as_ptr(), ptr as *mut u8, url.len());
-         out.add(at + 1).write(url.len());
-         break;
+         count += 1;
       }
-   }
-   ctx.jump = ctx.x[30];
-}
-
-/// Calls a URL builder with `x0`..`x5` and `x8` as `regs` has them.
-///
-/// # Safety
-///
-/// `f` takes those registers as its arguments, and `x8` has room for its
-/// result.
-unsafe fn call_url(f: usize, regs: &[u64]) {
-   // SAFETY: as the caller says; the call follows the C ABI.
-   unsafe {
-      core::arch::asm!(
-         "blr {f}",
-         f = in(reg) f,
-         inout("x0") regs[0] => _,
-         inout("x1") regs[1] => _,
-         inout("x2") regs[2] => _,
-         inout("x3") regs[3] => _,
-         inout("x4") regs[4] => _,
-         inout("x5") regs[5] => _,
-         inout("x8") regs[8] => _,
-         clobber_abi("C"),
-      );
+      count
    }
 }
 
-/// A Rust `String`, as Phoenix passes one. With no capacity, dropping it frees
-/// nothing.
-#[repr(C)]
-struct RustString {
-   cap: usize,
-   ptr: *const u8,
-   len: usize,
+static SOURCES: std::sync::LazyLock<RwLock<Sources>> = std::sync::LazyLock::new(RwLock::default);
+static DRAWN: AtomicU64 = AtomicU64::new(0);
+static FOUND: OnceLock<Found> = OnceLock::new();
+static ORIGINAL: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+pub fn set_icons(text: &str) -> usize {
+   SOURCES
+      .write()
+      .unwrap_or_else(PoisonError::into_inner)
+      .update(text, true)
 }
 
-/// Calls `f(x0, x1, x2, s0)` with its result written to `x8`.
-///
-/// # Safety
-///
-/// `f` takes those arguments, and `x8` has room for its result.
-unsafe fn call(f: usize, x0: usize, x1: u64, x2: usize, s0: f32, x8: *mut u8) {
-   // SAFETY: as the caller says; the call follows the C ABI.
-   unsafe {
-      core::arch::asm!(
-         "blr {f}",
-         f = in(reg) f,
-         inout("x0") x0 => _,
-         inout("x1") x1 => _,
-         inout("x2") x2 => _,
-         inout("s0") s0 => _,
-         inout("x8") x8 => _,
-         clobber_abi("C"),
-      );
-   }
-}
-
-/// The CDN settings the mention's caller uses, if they look right: a `String`
-/// URL first.
-fn cdn_settings(found: &Found, sp: usize) -> Option<usize> {
-   // SAFETY: `sp` is the caller's live stack pointer.
-   let context = unsafe { ((sp + found.context_slot) as *const usize).read() };
-   if context < 0x1_0000 {
-      return None;
-   }
-   let settings = context + found.cdn_settings;
-   // SAFETY: the context Phoenix keeps there for the mention's caller.
-   let (ptr, len) = unsafe {
-      (
-         ((settings + 8) as *const usize).read(),
-         ((settings + 16) as *const usize).read(),
-      )
-   };
-   if ptr < 0x1_0000 || !(8..256).contains(&len) {
-      return None;
-   }
-   // SAFETY: the URL `String`'s bytes.
-   let head = unsafe { std::slice::from_raw_parts(ptr as *const u8, 8) };
-   (head == b"https://").then_some(settings)
+pub fn set_avatars(text: &str) -> usize {
+   SOURCES
+      .write()
+      .unwrap_or_else(PoisonError::into_inner)
+      .update(text, false)
 }
 
 pub fn stats() -> String {
-   format!(
-      "dots seen {}, icons drawn {}, avatars drawn {}, last role {}",
-      SEEN.load(Ordering::Relaxed),
-      SWAPPED.load(Ordering::Relaxed),
-      AVATARS_DRAWN.load(Ordering::Relaxed),
-      LAST_ROLE.load(Ordering::Relaxed)
-   )
+   format!("{} mention images drawn", DRAWN.load(Ordering::Relaxed))
 }
 
-/// At the start of the push: `x1` is the box, `x30` where it returns to, and
-/// the caller's mention in `found.mention`, its role id at `0x20`.
-fn on_push(ctx: &mut Context) {
-   let Some(found) = FOUND.get() else {
-      return;
-   };
-   if ctx.x[30] as usize != found.dot_return {
-      return;
-   }
-   DOT_PUSHED.set(true);
-   if ctx.x[1] == 0 {
-      return;
-   }
-   let item = ctx.x[1] as *mut u8;
-   // SAFETY: the caller passes a live 0x98-byte box, built on its own stack.
-   let bytes = unsafe { std::slice::from_raw_parts_mut(item, 0x98) };
-   let word = |bytes: &[u8], off: usize| {
-      u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap_or_default())
-   };
-   if word(bytes, 0) != QUAD
-      || bytes[0x50] != STATIC_STR
-      || word(bytes, 0x60) != DOT_ID.len() as u64
+pub fn install(found: Found) -> Result<(), String> {
+   let api = crate::api().ok_or("Sunbird's API is gone")?;
+   // A reload gets fresh maps. Labels already drawn still borrow their strings.
    {
-      return;
+      let mut sources = SOURCES.write().unwrap_or_else(PoisonError::into_inner);
+      sources.avatars.clear();
+      sources.roles.clear();
    }
-   // SAFETY: a tagged `&'static str`, as the check above found.
-   let id = unsafe { std::slice::from_raw_parts(word(bytes, 0x58) as *const u8, DOT_ID.len()) };
-   if id != DOT_ID {
-      return;
-   }
-   SEEN.fetch_add(1, Ordering::Relaxed);
-   let mention = ctx.x.get(found.mention).copied().unwrap_or_default() as usize;
-   if mention == 0 {
-      return;
-   }
-   // SAFETY: the dot is built for the mention in that register, live in the
-   // caller.
-   let role = unsafe { (mention as *const u64).add(4).read() };
-   LAST_ROLE.store(role, Ordering::Relaxed);
-   let Some(content) = icon_content(found, ctx.sp(), role) else {
-      return;
-   };
-   bytes[..0x38].copy_from_slice(&content);
-   place(bytes, 0.0);
-   SWAPPED.fetch_add(1, Ordering::Relaxed);
-}
-
-/// What an icon box shows for `role`: the first 0x38 bytes of a box, as a
-/// channel mention's server icon has them: an image (kind `4` and its loader),
-/// then a string naming it.
-fn icon_content(found: &Found, sp: usize, role: u64) -> Option<[u8; 0x38]> {
-   match icon(role)? {
-      Icon::Image { hash, url } => image_content(found, sp, role, hash, url),
-      Icon::Emoji(emoji) => emoji_content(found, emoji),
-   }
-}
-
-/// An image box's content for `id`, through the server icon's loader: `hash` is
-/// what the URL builder gets, `url` the image's URL.
-fn image_content(
-   found: &Found,
-   sp: usize,
-   id: u64,
-   hash: &'static str,
-   url: &'static str,
-) -> Option<[u8; 0x38]> {
-   let mut image = [0u64; 4];
-   let settings = cdn_settings(found, sp)?;
-   // Room for the settings' clone, which has grown between builds (0x70 bytes,
-   // then 0x90).
-   let mut cdn = [0u64; 0x40];
-   let hash = RustString {
-      cap: 0,
-      ptr: hash.as_ptr(),
-      len: hash.len(),
-   };
-   // SAFETY: Phoenix's own calls, as the channel mention's server icon makes
-   // them; `cdn` is moved into the second, and `hash` has no capacity to free.
-   unsafe {
-      call(
-         found.clone_cdn,
-         settings,
-         0,
-         0,
-         0.0,
-         cdn.as_mut_ptr().cast(),
-      );
-      call(
-         found.server_icon,
-         cdn.as_ptr() as usize,
-         id,
-         (&raw const hash) as usize,
-         SIZE,
-         image.as_mut_ptr().cast(),
-      );
-   }
-   content_of(image, url)
-}
-
-fn emoji_content(found: &Found, emoji: &'static str) -> Option<[u8; 0x38]> {
-   let mut image = [0u64; 4];
-   // SAFETY: Phoenix's call, as the member list's role icon makes it. It writes
-   // 0x18 bytes.
-   unsafe {
-      call(
-         found.emoji_image,
-         emoji.as_ptr() as usize,
-         emoji.len() as u64,
-         0,
-         SIZE,
-         image.as_mut_ptr().cast(),
+   let found = FOUND.get_or_init(|| found);
+   // SAFETY: locate verifies the builder and its calls. The static slot
+   // outlives the detour and is populated before Sunbird publishes it.
+   let rc = unsafe {
+      (api.hook)(
+         api.context,
+         found.pill as *mut c_void,
+         pill as *mut c_void,
+         ORIGINAL.as_ptr(),
       )
    };
-   content_of(image, emoji)
-}
-
-/// The first 0x38 bytes of a box showing `image`, named `name`.
-fn content_of(image: [u64; 4], name: &'static str) -> Option<[u8; 0x38]> {
-   if image[0] != LOADED_IMAGE {
-      return None;
-   }
-   let mut content = [0u8; 0x38];
-   for (i, word) in image.iter().enumerate() {
-      content[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
-   }
-   content[0x20] = STATIC_STR;
-   content[0x28..0x30].copy_from_slice(&(name.as_ptr() as u64).to_le_bytes());
-   content[0x30..0x38].copy_from_slice(&(name.len() as u64).to_le_bytes());
-   Some(content)
-}
-
-/// Sizes the box like a channel mention's server icon, with no background.
-fn place(bytes: &mut [u8], radius: f32) {
-   bytes[0x70..0x84].fill(0);
-   for (off, value) in [
-      (0x84, SIZE),
-      (0x88, 3.0),
-      (0x8C, 0.0),
-      (0x90, 3.2),
-      (0x94, radius),
-   ] {
-      bytes[off..off + 4].copy_from_slice(&f32::to_le_bytes(value));
-   }
-}
-
-/// Where the dot code and the code that skips it meet: when no dot was drawn,
-/// adds the role's icon to the mention's text element.
-fn on_join(ctx: &mut Context) {
-   let Some(found) = FOUND.get() else {
-      return;
-   };
-   if DOT_PUSHED.take() {
-      return;
-   }
-   let sp = ctx.sp();
-   let mention = ctx.x.get(found.mention).copied().unwrap_or_default() as usize;
-   if mention == 0 {
-      return;
-   }
-   // SAFETY: the mention in its register, live in the caller: its kind at 0x10,
-   // then a user's id at 0x18 or a role's at 0x20.
-   let [kind, user, role] = unsafe { [2, 3, 4].map(|i| (mention as *const u64).add(i).read()) };
-   let (content, id, radius) = match kind {
-      ROLE_MENTION if icon(role).is_some() => (icon_content(found, sp, role), ICON_ID, 0.0),
-      USER_MENTION => {
-         let Some((hash, url)) = avatar(user) else {
-            return;
-         };
-         (
-            image_content(found, sp, user, hash, url),
-            AVATAR_ID,
-            SIZE / 2.0,
-         )
-      },
-      _ => return,
-   };
-   let Some(content) = content else {
-      return;
-   };
-   let mut item = [0u8; 0x98];
-   item[..0x38].copy_from_slice(&content);
-   item[0x38] = NONE;
-   item[0x50] = STATIC_STR;
-   item[0x58..0x60].copy_from_slice(&(id.as_ptr() as u64).to_le_bytes());
-   item[0x60..0x68].copy_from_slice(&(id.len() as u64).to_le_bytes());
-   place(&mut item, radius);
-   let element = (sp + found.element) as *mut u8;
-   let mut out = [0u8; ELEMENT_SIZE];
-   // SAFETY: Phoenix's push, as the dot code makes it: the element is moved in
-   // and comes back in `out`, which goes back where it was.
-   unsafe {
-      call(
-         found.push,
-         element as usize,
-         item.as_ptr() as u64,
-         0,
-         0.0,
-         out.as_mut_ptr(),
-      );
-      std::ptr::copy_nonoverlapping(out.as_ptr(), element, ELEMENT_SIZE);
-   }
-   if id == AVATAR_ID {
-      &AVATARS_DRAWN
+   if rc == 0 {
+      Ok(())
    } else {
-      &SWAPPED
+      Err("could not hook mention pills".into())
    }
-   .fetch_add(1, Ordering::Relaxed);
+}
+
+// These values are moved through Phoenix, including inactive union fields.
+// Returning a struct uses the platform's indirect result (rcx or x8).
+#[repr(C)]
+struct Text([MaybeUninit<u64>; 21]);
+#[repr(C)]
+struct Image([MaybeUninit<u64>; 4]);
+#[repr(C)]
+struct Inline {
+   image:      Image,
+   label:      [usize; 3],
+   alt:        [usize; 3],
+   id:         [usize; 3],
+   offset:     usize,
+   background: [u32; 5],
+   size:       f32,
+   gap:        f32,
+   raise:      f32,
+   baseline:   f32,
+   radius:     f32,
+}
+const _: () = assert!(size_of::<Inline>() == 0x98 && size_of::<Text>() == 0xA8);
+
+type Pill = unsafe extern "C" fn(*mut Text, *const usize, usize, usize, usize, usize) -> Text;
+type Push = unsafe extern "C" fn(*mut Text, *mut Inline) -> Text;
+type UrlImage = unsafe extern "C" fn(*const [usize; 3], u8, f32) -> Image;
+type EmojiImage = unsafe extern "C" fn(*const u8, usize, f32) -> Image;
+
+fn label(text: &'static str) -> [usize; 3] {
+   [0x18, text.as_ptr() as usize, text.len()]
+}
+
+unsafe extern "C" fn pill(
+   text: *mut Text,
+   layout: *const usize,
+   start: usize,
+   end: usize,
+   context: usize,
+   style: usize,
+) -> Text {
+   // SAFETY: the original is published before dispatch, with the signature
+   // above.
+   let original: Pill = unsafe { transmute(ORIGINAL.load(Ordering::Acquire)) };
+   if let Some(found) = FOUND.get()
+      && !text.is_null()
+      && !layout.is_null()
+      && start < end
+   {
+      crate::guard((), || {
+         // SAFETY: the builder owns this text and borrows the layout for this
+         // range.
+         unsafe { decorate(found, text, layout, start, end) }
+      });
+   }
+   // SAFETY: all arguments are the caller's, including the possibly updated
+   // text.
+   unsafe { original(text, layout, start, end, context, style) }
+}
+
+unsafe fn decorate(found: &Found, text: *mut Text, layout: *const usize, start: usize, end: usize) {
+   // SAFETY: the render scans its span slice (pointer and count), each
+   // 0x50-byte span starting with its byte range. Only read the active ID.
+   let (runs, len) = unsafe { (layout.add(7).read() as *const usize, layout.add(8).read()) };
+   if runs.is_null() || len > 65536 {
+      return;
+   }
+   let mut source = None;
+   let mut user = false;
+   for i in 0..len {
+      // SAFETY: i is in the slice, and the first two words are the bounds.
+      let run = unsafe { runs.add(i * 10) };
+      // SAFETY: the range and kind are initialized for every span.
+      let (lo, hi, kind) = unsafe {
+         (
+            run.read(),
+            run.add(1).read(),
+            run.add(2).cast::<u32>().read(),
+         )
+      };
+      if lo != start || end > hi {
+         continue;
+      }
+      let sources = SOURCES.read().unwrap_or_else(PoisonError::into_inner);
+      // SAFETY: a user (6) stores its id immediately after the tag, a role
+      // (7) after the role metadata. Other spans don't have those fields.
+      source = unsafe {
+         match kind {
+            6 => {
+               user = true;
+               sources.avatars.get(&(run.add(3).read() as u64)).copied()
+            },
+            7 => sources.roles.get(&(run.add(4).read() as u64)).copied(),
+            _ => None,
+         }
+      };
+      break;
+   }
+   let Some(source) = source else { return };
+   // SAFETY: the URL function clones the supplied string, and the emoji
+   // constructor takes a UTF-8 slice. Both produce Phoenix's own image.
+   let (image, name) = unsafe {
+      match source {
+         Source::Url(url) => {
+            let make: UrlImage = transmute(found.image);
+            (make(&[0, url.as_ptr() as usize, url.len()], 6, SIZE), url)
+         },
+         Source::Emoji(emoji) => {
+            let make: EmojiImage = transmute(found.emoji);
+            (make(emoji.as_ptr(), emoji.len(), SIZE), emoji)
+         },
+      }
+   };
+   // SAFETY: both constructors initialize the image discriminant.
+   if unsafe { image.0[0].assume_init() } != 4 {
+      return;
+   }
+   let mut item = Inline {
+      image,
+      label: label(name),
+      alt: [0xFF, 0, 0],
+      id: label(if user {
+         "user-mention-avatar"
+      } else {
+         "role-mention-icon"
+      }),
+      offset: 0,
+      background: [0; 5],
+      size: SIZE,
+      gap: 3.0,
+      raise: 0.0,
+      baseline: 3.2,
+      radius: if user { SIZE / 2.0 } else { 0.0 },
+   };
+   // SAFETY: the text owns its optional box vector. A role dot just
+   // inserted at index zero is a plain quad and owns no image resources.
+   unsafe {
+      let boxes = (*text).0[19].assume_init() as *mut usize;
+      let dot = if !user && !boxes.is_null() && boxes.add(2).read() != 0 {
+         let first = boxes.add(1).read() as *mut Inline;
+         let id = std::ptr::addr_of!((*first).id);
+         if (*first).image.0[0].assume_init() == 9
+            && id.cast::<u8>().read() == 0x18
+            && id.cast::<usize>().add(1).read() == found.dot
+            && id.cast::<usize>().add(2).read() == DOT.len()
+         {
+            Some(first)
+         } else {
+            None
+         }
+      } else {
+         None
+      };
+      if let Some(dot) = dot {
+         dot.write(item)
+      } else {
+         let push: Push = transmute(found.push);
+         text.write(push(text, &raw mut item));
+      }
+   }
+   DRAWN.fetch_add(1, Ordering::Relaxed);
+}
+#[cfg(test)]
+mod tests {
+   use super::*;
+   #[test]
+   fn avatars_track_custom_and_both_default_formats() {
+      let mut sources = Sources::default();
+      assert_eq!(
+         sources.update("1:a_abcd,2:#1234,4194304:,bad:x,3:invalid/path", false),
+         3
+      );
+      for (id, end) in [
+         (1, "/avatars/1/a_abcd.webp?size=64"),
+         (2, "/embed/avatars/4.png"),
+         (4194304, "/embed/avatars/1.png"),
+      ] {
+         assert!(matches!(sources.avatars[&id],Source::Url(url) if url.ends_with(end)));
+      }
+   }
+
+   #[test]
+   fn role_updates_replace_the_snapshot_and_ignore_malformed_emoji() {
+      let mut sources = Sources::default();
+      assert_eq!(sources.update("7:hash,8:uf09f8ea8,9:u123,10:uff", true), 2);
+      assert!(matches!(sources.roles[&8], Source::Emoji("🎨")));
+      sources.update("7:hash", true);
+      assert_eq!(sources.roles.len(), 1);
+      assert_eq!(sources.strings.len(), 2);
+   }
 }

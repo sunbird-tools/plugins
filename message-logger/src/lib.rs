@@ -946,36 +946,29 @@ fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
 }
 
 /// A message as Phoenix keeps it in its store, under `{channel}:{id}` with
-/// both zero-padded to 20 digits on desktop. Phoenix draws rows it loaded from
-/// there without them passing through this plugin. Any key ending in the id
-/// answers when the exact one does not, at the cost of a scan.
+/// both zero-padded to 20 digits. Phoenix draws rows it loaded from there
+/// without them passing through this plugin.
 async fn cached(id: u64, channel: Option<u64>) -> Option<Entry> {
-   let mut lookups = Vec::new();
-   if let Some(channel) = channel {
-      lookups.push((
+   let (query, key) = match channel {
+      Some(channel) => (
          "SELECT CAST(v AS TEXT) FROM messages WHERE k = ? LIMIT 1",
          format!("{channel:020}:{id:020}"),
-      ));
-   }
-   lookups.push((
-      "SELECT CAST(v AS TEXT) FROM messages WHERE k LIKE ? LIMIT 1",
-      format!("%{id:020}"),
-   ));
-   for (query, key) in lookups {
-      let rows = sql(query.to_owned(), vec![key])
-         .await
-         .inspect_err(|err| write(Level::Warn, &format!("reading message {id}: {err:?}")))
-         .ok()?;
-      if let Some(entry) = rows
-         .rows
-         .first()
-         .and_then(|row| cell_text(row.first()))
-         .and_then(|text| entry_from_json(id, &text))
-      {
-         return Some(entry);
-      }
-   }
-   None
+      ),
+      None => (
+         "SELECT CAST(v AS TEXT) FROM messages WHERE k = (SELECT k FROM messages WHERE k GLOB ? \
+          LIMIT 1)",
+         format!("*:{id:020}"),
+      ),
+   };
+   let rows = sql(query.to_owned(), vec![key])
+      .await
+      .inspect_err(|err| write(Level::Warn, &format!("reading message {id}: {err:?}")))
+      .ok()?;
+   rows
+      .rows
+      .first()
+      .and_then(|row| cell_text(row.first()))
+      .and_then(|text| entry_from_json(id, &text))
 }
 
 /// What [`remember`] keeps of a message, from its JSON.
@@ -1354,7 +1347,7 @@ struct MessageLogger;
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_write],
    description: "Keeps deleted messages and edit history",
-   version: "0.4.19",
+   version: "0.4.20",
    author: "amaanq",
    tags: Hook,
    settings: Options,

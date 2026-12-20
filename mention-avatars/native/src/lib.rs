@@ -2,16 +2,17 @@
 //! Sunbird native library the `mention-avatars` plugin loads.
 //!
 //! Desktop Phoenix lays out mentions in its own Rust code, which no plugin API
-//! reaches. This finds that code ([`locate`]) and hooks it ([`stub`]) to draw
-//! each user's avatar and each role's icon from the hashes the plugin sends.
+//! reaches. This finds that code ([`locate`]) and hooks its pill builder to
+//! draw each user's avatar and each role's icon from the hashes the plugin
+//! sends.
 
-#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#![cfg(any(
+   all(target_os = "macos", target_arch = "aarch64"),
+   all(windows, target_arch = "x86_64")
+))]
 
-mod a64;
-mod code;
 mod icons;
 mod locate;
-mod stub;
 
 use std::{
    ffi::c_void,
@@ -184,32 +185,6 @@ unsafe extern "C" fn take_reply(slot: *mut c_void, bytes: *const u8, len: usize)
    }
 }
 
-/// Hooks `target` through Sunbird with site `site`'s stub, which runs
-/// `handler` there.
-fn hook(site: usize, target: usize, handler: stub::Handler) -> Result<(), String> {
-   let api = api().ok_or("Sunbird's API is gone")?;
-   let (Some(slot), Some(detour)) = (stub::SITE.get(site), stub::stub(site)) else {
-      return Err(format!("no hook site {site}"));
-   };
-   slot.set_handler(handler);
-   // SAFETY: the stub keeps every register but those its handler changes, and
-   // reads the original from the site's static slot, laid out as the
-   // `*mut c_void` Sunbird writes.
-   let status = unsafe {
-      (api.hook)(
-         api.context,
-         std::ptr::with_exposed_provenance_mut(target),
-         detour,
-         slot.original.as_ptr(),
-      )
-   };
-   if status == 0 {
-      Ok(())
-   } else {
-      Err(format!("Sunbird refused to hook {target:#x} (see its log)"))
-   }
-}
-
 /// Asks every visible window for a frame.
 fn redraw() {
    if let Some(api) = api() {
@@ -219,9 +194,24 @@ fn redraw() {
 }
 
 fn start() -> Result<String, String> {
-   icons::install(code::running(|code| {
-      code.found("mentions", locate::locate)
-   })?)?;
+   use phoenix_sigs::index::{
+      Index,
+      Isa,
+   };
+   let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+   // SAFETY: the host executable remains loaded until process exit.
+   let image = unsafe { phoenix_hook::image::Image::loaded() }
+      .into_iter()
+      .find(|i| std::path::Path::new(&i.path) == exe)
+      .ok_or("missing Phoenix image")?;
+   let found = cached("mention-pill", || {
+      let parts = index_parts().ok_or("missing Phoenix index")?;
+      // SAFETY: Sunbird keeps this image's index alive and from_parts verifies
+      // the table version and image base.
+      let ix = unsafe { Index::from_parts(&image, Isa::HOST, parts) }?;
+      locate::locate(&ix)
+   })?;
+   icons::install(found)?;
    Ok("avatars and role icons in mentions".to_owned())
 }
 

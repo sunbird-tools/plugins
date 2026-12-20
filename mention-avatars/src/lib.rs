@@ -29,6 +29,7 @@ use sunbird::plugin::{
       Subscription,
       subscribe,
    },
+   host::running_on,
    json::Value,
    log::{
       Level,
@@ -40,6 +41,7 @@ use sunbird::plugin::{
       Rows,
       sql,
    },
+   types::Platform,
 };
 use sunbird_sdk::{
    Api,
@@ -48,7 +50,11 @@ use sunbird_sdk::{
 
 /// The library, pinned by hash. Set when building, so a release and the library
 /// it was built with always match.
-const LIBRARY: Option<(&str, &str)> = pinned(
+const WINDOWS: Option<(&str, &str)> = pinned(
+   option_env!("MENTION_AVATARS_NATIVE_WINDOWS_X86_64_URL"),
+   option_env!("MENTION_AVATARS_NATIVE_WINDOWS_X86_64_SHA256"),
+);
+const MACOS: Option<(&str, &str)> = pinned(
    option_env!("MENTION_AVATARS_NATIVE_MACOS_ARM64_URL"),
    option_env!("MENTION_AVATARS_NATIVE_MACOS_ARM64_SHA256"),
 );
@@ -65,6 +71,7 @@ const fn pinned(
 
 #[derive(Clone, Copy, sunbird_sdk::Tag)]
 enum Hook {
+   Ready,
    GuildCreate,
    RoleCreate,
    RoleUpdate,
@@ -138,9 +145,13 @@ fn note_roles(roles: &Value) -> bool {
       items if !items.is_empty() => items,
       _ => roles.entries().into_iter().map(|(_, role)| role).collect(),
    };
+   note_list(&list)
+}
+
+fn note_list(list: &[Value]) -> bool {
    STATE.with_borrow_mut(|state| {
       let mut changed = false;
-      for role in &list {
+      for role in list {
          let Some(id) = role.get("id").and_then(|id| id.text()) else {
             continue;
          };
@@ -188,13 +199,20 @@ fn note_users(users: impl IntoIterator<Item = (String, String)>) {
    }
 }
 
+fn default_avatar(discriminator: Option<String>) -> String {
+   discriminator
+      .filter(|d| d != "0")
+      .map_or_else(String::new, |d| format!("#{d}"))
+}
+
 /// A user object's `(id, avatar hash)`.
 fn user_of(user: &Value) -> Option<(String, String)> {
    let id = user.get("id")?.text()?;
-   let hash = user
-      .get("avatar")
-      .and_then(|hash| hash.text())
-      .unwrap_or_default();
+   // Partial user updates can omit avatar without resetting it.
+   let avatar = user.get("avatar")?;
+   let hash = avatar
+      .text()
+      .unwrap_or_else(|| default_avatar(user.get("discriminator").and_then(|d| d.text())));
    Some((id, hash))
 }
 
@@ -233,19 +251,32 @@ async fn load_roles() -> Result<(), String> {
 }
 
 async fn load_users() -> Result<(), String> {
-   let rows = sql(
-      "SELECT json_extract(CAST(v AS TEXT), '$.id') AS i, json_extract(CAST(v AS TEXT), \
-       '$.avatar') AS a FROM users"
-         .to_owned(),
-      Vec::new(),
-   )
-   .await?;
-   note_users((0..rows.rows.len()).filter_map(|row| {
-      Some((
-         cell(&rows, "i", row)?,
-         cell(&rows, "a", row).unwrap_or_default(),
-      ))
-   }));
+   // Store queries are capped at 10,000 rows. Advance by the indexed key
+   // so a newly cached user cannot shift the next page.
+   let mut after = String::new();
+   loop {
+      let rows = sql(
+         "SELECT k, json_extract(CAST(v AS TEXT),'$.id') AS i, json_extract(CAST(v AS \
+          TEXT),'$.avatar') AS a, json_extract(CAST(v AS TEXT),'$.discriminator') AS d FROM users \
+          WHERE k > ? ORDER BY k LIMIT 2048"
+            .to_owned(),
+         vec![after.clone()],
+      )
+      .await?;
+      note_users((0..rows.rows.len()).filter_map(|row| {
+         Some((
+            cell(&rows, "i", row)?,
+            cell(&rows, "a", row).unwrap_or_else(|| default_avatar(cell(&rows, "d", row))),
+         ))
+      }));
+      if rows.rows.len() < 2048 {
+         break;
+      }
+      let Some(next) = cell(&rows, "k", rows.rows.len() - 1).filter(|k| *k > after) else {
+         break;
+      };
+      after = next;
+   }
    Ok(())
 }
 
@@ -257,13 +288,18 @@ struct MentionAvatars;
    description: "Shows avatars in user mentions and role icons in role mentions",
    version: "0.1.0",
    author: "Ven, SerStars (Vencord)",
-   platform: ["macos-arm64"],
+   platform: ["windows-x86_64","macos-arm64"],
    min_sunbird: "2026.12.06.2239",
    warning: "Downloads and runs native code inside Discord to draw avatars and role icons in mentions",
 )]
 impl Plugin for MentionAvatars {
    async fn init() -> Result<(), String> {
-      let (url, sha256) = LIBRARY.ok_or("no native library for this platform in this build")?;
+      let (url, sha256) = match running_on() {
+         Platform::Windows => WINDOWS,
+         Platform::Macos => MACOS,
+         _ => None,
+      }
+      .ok_or("no native library for this platform in this build")?;
       let library = native::load(url.to_owned(), sha256.to_owned()).await?;
       STATE.with_borrow_mut(|state| state.library = Some(library));
       if let Some(status) = call("status", "") {
@@ -276,6 +312,7 @@ impl Plugin for MentionAvatars {
          author:  None,
       };
       let subscriptions = vec![
+         subscribe(Hook::Ready.into(), Event::Ready.name(), all)?,
          subscribe(Hook::GuildCreate.into(), Event::GuildCreate.name(), all)?,
          subscribe(Hook::RoleCreate.into(), "GUILD_ROLE_CREATE", all)?,
          subscribe(Hook::RoleUpdate.into(), "GUILD_ROLE_UPDATE", all)?,
@@ -285,13 +322,15 @@ impl Plugin for MentionAvatars {
          subscribe(Hook::UserUpdate.into(), Event::UserUpdate.name(), all)?,
       ];
       // Channel history, before Phoenix lays it out.
-      let history = observe(Hook::History.into(), &Route {
-         method:   Some(Method::Get),
-         endpoint: Endpoint::Named(Api::Messages.name().to_owned()),
+      let history = [Api::Messages, Api::Search].map(|endpoint| {
+         observe(Hook::History.into(), &Route {
+            method:   Some(Method::Get),
+            endpoint: Endpoint::Named(endpoint.name().to_owned()),
+         })
       });
       STATE.with_borrow_mut(|state| {
          state.subscriptions = subscriptions;
-         state.interceptors = vec![history];
+         state.interceptors = history.into();
       });
 
       if let Err(err) = load_roles().await {
@@ -306,6 +345,19 @@ impl Plugin for MentionAvatars {
    async fn gateway_event(tag: Hook, payload: &Payload) {
       let json = payload.json();
       match tag {
+         Hook::Ready => {
+            if let Some(guilds) = json.get("guilds") {
+               for guild in guilds.items() {
+                  if let Some(roles) = guild.get("roles") {
+                     note_roles(&roles);
+                  }
+               }
+               push_icons();
+            }
+            if let Some(users) = json.get("users") {
+               note_users(users.items().iter().filter_map(user_of));
+            }
+         },
          Hook::GuildCreate => {
             if json.get("roles").is_some_and(|roles| note_roles(&roles)) {
                push_icons();
@@ -313,7 +365,7 @@ impl Plugin for MentionAvatars {
          },
          Hook::RoleCreate | Hook::RoleUpdate => {
             if let Some(role) = json.get("role")
-               && note_roles(&Value::parse(&format!("[{}]", role.to_text())).unwrap_or(role))
+               && note_list(&[role])
             {
                push_icons();
             }
@@ -337,8 +389,6 @@ impl Plugin for MentionAvatars {
       if !(200..300).contains(&status) {
          return;
       }
-      if let Some(list) = body.json() {
-         note_users(list.items().iter().flat_map(users_in));
-      }
+      note_users(body.messages().iter().flat_map(|m| users_in(&m.json())));
    }
 }

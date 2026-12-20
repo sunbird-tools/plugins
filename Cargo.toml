@@ -9,13 +9,16 @@ members  = [
   "platform-indicators",
   "relationship-notifier",
   "reviewdb",
+  "role-color-everywhere",
   "server-details",
   "shader-background",
+  "show-all-message-buttons",
 ]
 # Native libraries for Discord's own process, built for desktop targets on their own.
 exclude  = [
   "mention-avatars/native",
   "shader-background/native",
+  "show-all-message-buttons/native",
 ]
 resolver = "3"
 
