@@ -96,6 +96,16 @@
       "crc32": 1935697602
     },
     {
+      "description": "View the permissions a user or channel has, and the roles of a server",
+      "version": "1.1.0",
+      "author": "yuax",
+      "min-sunbird": "2026.12.20.1653",
+      "name": "permissions-viewer",
+      "format": "wasm",
+      "sha256": "52a3e3c9955e4a2088cb1e51d3097e2d0bba19d643ab3d080228980a7131fd30",
+      "crc32": 253420020
+    },
+    {
       "description": "Shows someone's roles and permissions on a server and in a channel",
       "version": "1.0.3",
       "author": "yuax",
