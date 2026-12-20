@@ -162,6 +162,19 @@
     },
     {
       "description": "Right-click a server for Server Info, friends, blocked and ignored users. Optionally show details on hover.",
+      "version": "1.0.7",
+      "author": "TheKingOppaiDragon",
+      "platform": [
+        "desktop"
+      ],
+      "min-sunbird": "2026.12.17.1452",
+      "name": "server-details",
+      "format": "wasm",
+      "sha256": "d2085e6f58404f6c6b18154ef32348ad5a913cb6e6f9531b9f8277c165c48f6d",
+      "crc32": 1387204983
+    },
+    {
+      "description": "Right-click a server for Server Info, friends, blocked and ignored users. Optionally show details on hover.",
       "version": "1.0.6",
       "author": "TheKingOppaiDragon",
       "platform": [
