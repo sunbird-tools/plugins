@@ -1,0 +1,13 @@
+{
+  "description": "Right-click a server for Server Info, friends, blocked and ignored users. Optionally show details on hover.",
+  "version": "1.0.8",
+  "author": "TheKingOppaiDragon",
+  "platform": [
+    "desktop"
+  ],
+  "min-sunbird": "2026.12.17.1452",
+  "name": "server-details",
+  "format": "wasm",
+  "sha256": "e479d6d3e634f91cdadef1a84738fdbf0a0d2bb6ec9974dca45635a3270c2751",
+  "crc32": 316431182
+}
