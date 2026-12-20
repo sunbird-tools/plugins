@@ -40,6 +40,25 @@
       "crc32": 942562378
     },
     {
+      "description": "Shows avatars in user mentions and role icons in role mentions",
+      "version": "0.1.0",
+      "author": "Ven, SerStars (Vencord)",
+      "platform": [
+        "windows-x86_64",
+        "macos-arm64"
+      ],
+      "warning": "Downloads and runs native code inside Discord to draw avatars and role icons in mentions",
+      "min-sunbird": "2026.12.06.2239",
+      "name": "mention-avatars",
+      "format": "wasm",
+      "sha256": "53b1b06ae153e67310f082fad182555e5c73c6a9f1efde8b4b107cf2e2bca2c3",
+      "crc32": 2091151741,
+      "native": {
+        "mention-avatars-macos-arm64.dylib": "5e0fb4a705ac8a0b96955e959f7423fc2e6af73c26b8540137e9da6e0fda7e7b",
+        "mention-avatars-windows-x86_64.dll": "5f416b270ea42a98d54edad37e709286ca0655cf84c65777aa7307f8769e6baf"
+      }
+    },
+    {
       "description": "Keeps deleted messages and edit history",
       "version": "0.4.20",
       "author": "amaanq",
