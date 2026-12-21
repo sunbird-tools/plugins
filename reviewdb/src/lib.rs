@@ -32,6 +32,7 @@ use sunbird::plugin::{
       Image,
       Input,
       InputStyle,
+      MenuTarget,
       Mounted,
       Node,
       Space,
@@ -75,6 +76,7 @@ struct Review {
    id:        u64,
    sender:    Sender,
    comment:   String,
+   #[json(rename = "type")]
    #[json(default)]
    type_:     u32,
    #[json(default)]
@@ -240,6 +242,7 @@ fn revoke(range: &Range<u32>) {
 }
 
 fn forget_login() {
+   update_settings();
    LOGINS.with_borrow_mut(|logins| *logins += 1);
    PROFILES.with_borrow_mut(|profiles| {
       for known in profiles.values_mut() {
@@ -257,6 +260,9 @@ fn token() -> String {
       .unwrap_or_default();
    if !stored.is_empty() {
       return stored;
+   }
+   if storage::get("ignorePastedToken").is_some() {
+      return String::new();
    }
    match get_setting("token") {
       SettingValue::Text(text) => text.trim().to_owned(),
@@ -320,17 +326,13 @@ async fn call<T: FromJson + std::fmt::Debug>(
 
 fn logout(why: &str) {
    storage::delete("token");
+   // The settings API can read a pasted token but only its owner can clear it.
+   // Never fall back to that token after logging out or an expired login.
+   if !token().is_empty() {
+      let _ = storage::set("ignorePastedToken", "true");
+   }
    if !why.is_empty() {
-      let pasted = match get_setting("token") {
-         SettingValue::Text(text) => text.trim().to_owned(),
-         _ => String::new(),
-      };
-      let text = if !pasted.is_empty() {
-         format!("{why}, but a pasted token is still set")
-      } else {
-         why.to_owned()
-      };
-      toast(&text);
+      toast(why);
    }
    forget_login();
 }
@@ -491,7 +493,7 @@ fn date(timestamp: u64) -> String {
    if month <= 2 {
       year += 1;
    }
-   format!("{year:04}-{month:02}-{day:02}")
+   format!("{day:02}.{month:02}.{year:04}")
 }
 
 /// Image links in a review, shown as pictures, and the text without a lone
@@ -602,6 +604,26 @@ fn column(gap: Space, align: Align) -> Node {
       .unwrap_or_else(|_| Node::create(0, &Component::Column(stack(gap, align))).unwrap())
 }
 
+mod desktop;
+
+fn on_desktop() -> bool {
+   use sunbird::plugin::types::Platform;
+   !matches!(
+      sunbird::plugin::host::running_on(),
+      Platform::Android | Platform::Ios
+   )
+}
+
+/// Opens `user`'s reviews once their first page has loaded, so the dialog
+/// opens with its count in the title.
+async fn open_desktop(user: u64) {
+   desktop::reset(user);
+   refresh(user).await;
+   if let Err(err) = desktop::open(user) {
+      toast(&err);
+   }
+}
+
 fn ensure_ui(user: u64) -> Result<(), String> {
    let need =
       PROFILES.with_borrow(|profiles| profiles.get(&user).is_none_or(|known| known.ui.is_none()));
@@ -628,7 +650,11 @@ fn ensure_ui(user: u64) -> Result<(), String> {
 
 fn build(user: u64) -> Result<(), String> {
    let first = NEXT_TAG.with_borrow(|tag| *tag);
-   let built = build_nodes(user);
+   let built = if on_desktop() {
+      desktop::draw(user)
+   } else {
+      build_nodes(user)
+   };
    let fresh = first..NEXT_TAG.with_borrow(|tag| *tag);
    if built.is_err() {
       revoke(&fresh);
@@ -887,7 +913,9 @@ fn build_nodes(user: u64) -> Result<(), String> {
 }
 
 fn render(user: u64) {
-   let _ = build(user);
+   if let Err(err) = build(user) {
+      toast(&err);
+   }
 }
 
 async fn refresh(user: u64) {
@@ -1303,71 +1331,85 @@ async fn check_inbox() {
    }
 }
 
+fn update_settings() {
+   let logged_in = !token().is_empty();
+   let (key, action, status) = if logged_in {
+      ("logout", "Log out", "Logged in")
+   } else {
+      ("login", "Log in", "Not logged in")
+   };
+   define_settings(&[
+      Spec {
+         key:         key.to_owned(),
+         title:       action.to_owned(),
+         description: Some(format!("ReviewDB account\n{status}")),
+         kind:        Kind::Button(None),
+      },
+      Spec {
+         key:         "token".to_owned(),
+         title:       "Manual token (advanced)".to_owned(),
+         description: Some("Only enter a token if you can't log in with Discord.".to_owned()),
+         kind:        Kind::Secret(String::new()),
+      },
+      Spec {
+         key:         "blocks".to_owned(),
+         title:       "Manage blocks".to_owned(),
+         description: Some(
+            "Blocked users\nView or unblock people you've blocked on ReviewDB.".to_owned(),
+         ),
+         kind:        Kind::Button(None),
+      },
+      Spec {
+         key:         "disableAds".to_owned(),
+         title:       "Hide ReviewDB ads".to_owned(),
+         description: None,
+         kind:        Kind::Switch(SwitchSpec {
+            default: false,
+            holds:   None,
+         }),
+      },
+      Spec {
+         key:         "disableWarnings".to_owned(),
+         title:       "Hide ReviewDB warnings".to_owned(),
+         description: None,
+         kind:        Kind::Switch(SwitchSpec {
+            default: false,
+            holds:   None,
+         }),
+      },
+      Spec {
+         key:         "notify".to_owned(),
+         title:       "New review notices".to_owned(),
+         description: Some("Check for new reviews when Discord starts.".to_owned()),
+         kind:        Kind::Switch(SwitchSpec {
+            default: true,
+            holds:   None,
+         }),
+      },
+   ]);
+}
+
 struct ReviewDb;
 
 #[sunbird_sdk::plugin(
    grants: [discord_write, http],
    description: "Adds a ReviewDB tab to user profiles",
-   version: "0.2.5",
+   version: "0.3.1",
    author: "mantikafasi",
+   // The SDK this plugin pins is newer than the workspace's: its hover row
+   // and markup nodes load only on Sunbird built from that commit on.
+   min_sunbird: "2026.12.17.1729",
 )]
 impl Plugin for ReviewDb {
    async fn init() -> Result<(), String> {
-      define_settings(&[
-         Spec {
-            key:         "disableAds".to_owned(),
-            title:       "Hide ReviewDB ads".to_owned(),
-            description: None,
-            kind:        Kind::Switch(SwitchSpec {
-               default: false,
-               holds:   None,
-            }),
-         },
-         Spec {
-            key:         "disableWarnings".to_owned(),
-            title:       "Hide ReviewDB warnings".to_owned(),
-            description: None,
-            kind:        Kind::Switch(SwitchSpec {
-               default: false,
-               holds:   None,
-            }),
-         },
-         Spec {
-            key:         "notify".to_owned(),
-            title:       "New review notices".to_owned(),
-            description: Some("Say when someone reviewed you, at start".to_owned()),
-            kind:        Kind::Switch(SwitchSpec {
-               default: true,
-               holds:   None,
-            }),
-         },
-         Spec {
-            key:         "token".to_owned(),
-            title:       "ReviewDB token".to_owned(),
-            description: Some(
-               "Only if logging in with Discord doesn't work: paste a token here".to_owned(),
-            ),
-            kind:        Kind::Secret(String::new()),
-         },
-         Spec {
-            key:         "login".to_owned(),
-            title:       "Log in to ReviewDB".to_owned(),
-            description: None,
-            kind:        Kind::Button(None),
-         },
-         Spec {
-            key:         "logout".to_owned(),
-            title:       "Log out of ReviewDB".to_owned(),
-            description: None,
-            kind:        Kind::Button(None),
-         },
-         Spec {
-            key:         "blocks".to_owned(),
-            title:       "Blocked ReviewDB users".to_owned(),
-            description: None,
-            kind:        Kind::Button(None),
-         },
-      ]);
+      update_settings();
+      // A saved manual token becomes readable only after its first definition.
+      if !token().is_empty() {
+         update_settings();
+      }
+      if on_desktop() {
+         desktop::register_menu();
+      }
       match add_profile_tab(TAB_TAG, "Reviews", 0) {
          Ok(tab) => TAB.set(Some(tab)),
          Err(err) => write(Level::Warn, &format!("tab: {}", err.name())),
@@ -1382,9 +1424,11 @@ impl Plugin for ReviewDb {
    async fn setting_changed(key: String, value: SettingValue) {
       if key == "token"
          && let SettingValue::Text(text) = value
-         && !text.trim().is_empty()
       {
-         storage::delete("token");
+         if !text.trim().is_empty() {
+            storage::delete("token");
+         }
+         storage::delete("ignorePastedToken");
          forget_login();
          reload_all().await;
       }
@@ -1402,14 +1446,20 @@ impl Plugin for ReviewDb {
       }
    }
 
+   async fn menu_action(_tag: u32, _child: Option<u32>, _target: MenuTarget, user: u64) {
+      open_desktop(user).await;
+   }
+
    async fn ui_event(tag: u32, event: Event, _place: Place) {
       match event {
+         Event::Opened(user) if on_desktop() => open_desktop(user).await,
          Event::Opened(user) => {
             if let Err(err) = ensure_ui(user) {
                write(Level::Warn, &format!("show tab: {err}"));
             }
             let _ = refresh(user).await;
          },
+         Event::Dismissed if on_desktop() => desktop::dismiss(tag),
          Event::Press => {
             let action = TAGS.with_borrow(|tags| tags.get(&tag).cloned());
             match action {
