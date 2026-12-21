@@ -131,6 +131,7 @@ impl Hook {
 struct Entry {
    guild:        u64,
    name:         String,
+   description:  Option<String>,
    icon:         Option<String>,
    vanity:       Option<String>,
    verification: Option<u64>,
@@ -279,6 +280,7 @@ async fn load(guild: u64) -> Result<Entry, String> {
    Ok(Entry {
       guild,
       name: text("name").unwrap_or_else(|| "Server".to_owned()),
+      description: text("description").filter(|s| !s.trim().is_empty()),
       icon: text("icon")
          .map(|hash| format!("https://cdn.discordapp.com/icons/{guild}/{hash}.png?size=64")),
       vanity: text("vanity_url_code").map(|code| format!("discord.gg/{code}")),
@@ -800,9 +802,12 @@ impl Page {
          }
       }
       title.insert(&counts, None);
+      if let Some(description) = &entry.description {
+         title.insert(&text(description, TextStyle::Body)?, None);
+      }
       header.insert(&title, None);
       root.insert(&header, None);
-      let nav = node(Component::Column(stack(Space::None, Align::Stretch)))?;
+      let nav = node(Component::Column(stack(Space::Sm, Align::Stretch)))?;
       let tabs = node(Component::Row(stack(Space::Sm, Align::Center)))?;
       let mut buttons = Vec::with_capacity(TABS.len());
       for (index, (tag, _)) in TABS.into_iter().enumerate() {
@@ -880,7 +885,7 @@ struct ServerDetails;
    grants: [gateway, discord_read],
    settings: Options,
    description: "Right-click a server for Server Info, friends, blocked and ignored users. Optionally show details on hover.",
-   version: "1.0.6",
+   version: "1.0.8",
    author: "TheKingOppaiDragon",
    // The SDK this plugin pins is newer than the workspace's: its markup and
    // server icon nodes load only on Sunbird built from that commit on.

@@ -131,17 +131,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
-name = "message-logger"
-version = "0.4.0"
+name = "mention-avatars"
+version = "0.1.0"
 dependencies = [
  "sunbird-sdk 0.8.4",
 ]
 
 [[package]]
-name = "permissions-viewer"
-version = "1.0.0"
+name = "message-logger"
+version = "0.5.0"
 dependencies = [
- "sunbird-sdk 0.8.4",
+ "sunbird-sdk 0.8.5 (git+https://github.com/sunbird-tools/sunbird?rev=40a3330b65893dbc3808ac343fc8c42a057e7bc0)",
+]
+
+[[package]]
+name = "permissions-viewer"
+version = "1.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.5 (git+https://github.com/sunbird-tools/sunbird?rev=40a3330b65893dbc3808ac343fc8c42a057e7bc0)",
 ]
 
 [[package]]
@@ -191,6 +198,13 @@ name = "reviewdb"
 version = "0.3.1"
 dependencies = [
  "sunbird-sdk 0.8.5 (git+https://github.com/sunbird-tools/sunbird?rev=f4786588336869ee39e18f1ed2527e487df0bebe)",
+]
+
+[[package]]
+name = "role-color-everywhere"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.4",
 ]
 
 [[package]]
@@ -250,13 +264,20 @@ dependencies = [
 
 [[package]]
 name = "server-details"
-version = "1.0.6"
+version = "1.0.8"
 dependencies = [
  "sunbird-sdk 0.8.5 (git+https://github.com/sunbird-tools/sunbird?rev=441d5de4d900a3e859b3a45ff912db5763d029c8)",
 ]
 
 [[package]]
 name = "shader-background"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.4",
+]
+
+[[package]]
+name = "show-all-message-buttons"
 version = "0.1.0"
 dependencies = [
  "sunbird-sdk 0.8.4",
@@ -275,6 +296,16 @@ version = "0.8.4"
 source = "git+https://github.com/sunbird-tools/sunbird?rev=de415958b80111ed5f5f2e121dac14a74a66328b#de415958b80111ed5f5f2e121dac14a74a66328b"
 dependencies = [
  "sunbird-sdk-macros 0.8.4",
+ "talc",
+ "wit-bindgen",
+]
+
+[[package]]
+name = "sunbird-sdk"
+version = "0.8.5"
+source = "git+https://github.com/sunbird-tools/sunbird?rev=40a3330b65893dbc3808ac343fc8c42a057e7bc0#40a3330b65893dbc3808ac343fc8c42a057e7bc0"
+dependencies = [
+ "sunbird-sdk-macros 0.8.5 (git+https://github.com/sunbird-tools/sunbird?rev=40a3330b65893dbc3808ac343fc8c42a057e7bc0)",
  "talc",
  "wit-bindgen",
 ]
@@ -303,6 +334,18 @@ dependencies = [
 name = "sunbird-sdk-macros"
 version = "0.8.4"
 source = "git+https://github.com/sunbird-tools/sunbird?rev=de415958b80111ed5f5f2e121dac14a74a66328b#de415958b80111ed5f5f2e121dac14a74a66328b"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde",
+ "serde_json",
+ "syn",
+]
+
+[[package]]
+name = "sunbird-sdk-macros"
+version = "0.8.5"
+source = "git+https://github.com/sunbird-tools/sunbird?rev=40a3330b65893dbc3808ac343fc8c42a057e7bc0#40a3330b65893dbc3808ac343fc8c42a057e7bc0"
 dependencies = [
  "proc-macro2",
  "quote",

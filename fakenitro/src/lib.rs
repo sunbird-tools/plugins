@@ -453,7 +453,7 @@ impl Patterns {
          emoji_link:   Pattern::parse(&cdn_links("emojis", "png|jpe?g|webp|gif"), links)?,
          sticker_link: Pattern::parse(&cdn_links("stickers", "png|webp|gif|apng|json"), links)?,
          asset:        Pattern::parse(
-            r"/(emojis|stickers)/(\d{15,22})\.(\w+)",
+            r"/(?:emojis|stickers)/(\d{15,22})\.(\w+)",
             PatternFlags::IGNORE_CASE,
          )?,
          gif_link:     Pattern::parse(r"\[([^\]\n]*)\]\((https?://[^\s)<>]+)\)", global)?,
@@ -1770,7 +1770,7 @@ struct Fakenitro;
    grants: [rewrite, discord_write, messages],
    description: "Unlocks Nitro stream quality, themes and app icons, sends custom emojis and \
                  stickers as links, and renders fake emojis, stickers, and GIFs as real ones",
-   version: "0.7.8",
+   version: "0.7.9",
    author: "mantikafasi",
 )]
 impl Plugin for Fakenitro {
