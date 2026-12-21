@@ -21,6 +21,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
+name = "chat-exporter"
+version = "1.2.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sunbird-sdk 0.8.7",
+ "transcript",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -324,6 +334,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sunbird-sdk"
+version = "0.8.7"
+source = "git+https://github.com/sunbird-tools/sunbird?rev=8e0c24c295da665348d41b80b45263229f375b1c#8e0c24c295da665348d41b80b45263229f375b1c"
+dependencies = [
+ "sunbird-sdk-macros 0.8.7",
+ "talc",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "sunbird-sdk-macros"
 version = "0.8.4"
 source = "git+https://github.com/sunbird-tools/sunbird?rev=de415958b80111ed5f5f2e121dac14a74a66328b#de415958b80111ed5f5f2e121dac14a74a66328b"
@@ -372,6 +392,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sunbird-sdk-macros"
+version = "0.8.7"
+source = "git+https://github.com/sunbird-tools/sunbird?rev=8e0c24c295da665348d41b80b45263229f375b1c#8e0c24c295da665348d41b80b45263229f375b1c"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde",
+ "serde_json",
+ "syn",
+]
+
+[[package]]
 name = "syn"
 version = "3.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -390,6 +422,14 @@ checksum = "9bdc62107e1a4c0a67e090afe41d515f95e3a4d0c6b14c9fdab8732613001497"
 dependencies = [
  "allocator-api2",
  "lock_api",
+]
+
+[[package]]
+name = "transcript"
+version = "1.2.1"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
