@@ -1,0 +1,25 @@
+[package]
+name    = "soundboard-mic-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Built on its own: the plugins around it are wasm, this runs inside Discord.
+[workspace]
+
+[lib]
+crate-type = [ "cdylib" ]
+
+[dependencies]
+opus-decoder = "0.1"
+symphonia    = { default-features = false, features = [ "mp3", "ogg", "pcm", "vorbis", "wav" ], version = "0.5" }
+
+[profile.release]
+codegen-units = 1
+lto           = true
+strip         = true
+# The Opus decoder is pure Rust and only about three times faster than real time at lower
+# optimization levels, which delays a sound's start.
+opt-level = 3
+# The exported functions catch panics at the FFI boundary.
+panic = "unwind"
