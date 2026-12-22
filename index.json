@@ -181,6 +181,16 @@
     },
     {
       "description": "Colors mentions, role headers, voice users, reactions, poll voters and message text",
+      "version": "0.3.0",
+      "author": "403Denied, nrmu, KingFish, lewisakura, AutumnVN, Kyuuhachi, jamesbt365 (Vencord)",
+      "min-sunbird": "2026.12.22.1445",
+      "name": "role-color-everywhere",
+      "format": "wasm",
+      "sha256": "24479073495754d1ec08e56d4aeae0e01b5a2ac1459a6469597cd99b0db3bd15",
+      "crc32": 679294309
+    },
+    {
+      "description": "Colors mentions, role headers, voice users, reactions, poll voters and message text",
       "version": "0.2.0",
       "author": "403Denied, nrmu, KingFish, lewisakura, AutumnVN, Kyuuhachi, jamesbt365 (Vencord)",
       "min-sunbird": "2026.12.22.1445",
