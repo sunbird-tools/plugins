@@ -16,6 +16,7 @@ Larger [Sunbird](https://github.com/sunbird-tools/sunbird) plugins, built here a
 | [`role-color-everywhere`](role-color-everywhere) | Tints chat text by the author's highest colored role. Desktop mixes with the theme. Phones use a solid color on author and text. |
 | [`server-details`](server-details) | Right-click a server for Server Info, friends, blocked and ignored users. Extra details on hover are optional. |
 | [`show-all-message-buttons`](show-all-message-buttons) | Always shows every message button, as if Shift were held |
+| [`soundboard-mic`](soundboard-mic) | Plays soundboard sounds through your microphone, so people in the call hear them without Discord's soundboard. Windows x64 only |
 
 ## Building
 
