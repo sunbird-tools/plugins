@@ -1,0 +1,10 @@
+{
+  "description": "Keeps deleted messages and edit history",
+  "version": "0.6.0",
+  "author": "amaanq",
+  "min-sunbird": "2026.12.23.1659",
+  "name": "message-logger",
+  "format": "wasm",
+  "sha256": "0a80ba9f295ab638ce5b12432b9e6925dd2c0b3ab133c175cc72ed1d0af9acef",
+  "crc32": 3449356767
+}
