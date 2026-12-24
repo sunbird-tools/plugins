@@ -16,6 +16,7 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS history (
    account TEXT NOT NULL, id TEXT NOT NULL, channel TEXT, at INTEGER NOT NULL,
    deleted INTEGER NOT NULL, entry TEXT NOT NULL, PRIMARY KEY(account,id)
 ) WITHOUT ROWID";
+const RETRY_MS: u32 = 10_000;
 
 fn number(n: u64) -> Value {
    Value::Integer(i64::try_from(n).unwrap_or(i64::MAX))
@@ -377,11 +378,53 @@ pub(super) async fn deleted(channel: u64, low: Option<u64>, high: Option<u64>) {
    }
 }
 
+/// Whether the database takes a write at all. The row is gone again by the
+/// commit, but its pages still go to disk, so a full one fails too.
+async fn writable() -> bool {
+   database::transaction(vec![
+      put(0, 0, &Entry::default(), false),
+      statement("DELETE FROM history WHERE account=? AND id=?", vec![
+         key(0),
+         key(0),
+      ]),
+   ])
+   .await
+   .is_ok()
+}
+
+/// Commits `batch`, or one statement at a time when that fails, so a statement
+/// the database refuses cannot hold back the others. While nothing can be
+/// written, the rest goes back in line before what was queued since.
+async fn commit(batch: Vec<Statement>) -> Result<(), String> {
+   let Err(err) = database::transaction(batch.clone()).await else {
+      return Ok(());
+   };
+   let mut refused = 0;
+   let mut left = batch.into_iter();
+   while let Some(next) = left.next() {
+      if !writable().await {
+         PENDING.with_borrow_mut(|pending| {
+            pending
+               .commands
+               .splice(..0, std::iter::once(next).chain(left));
+         });
+         return Err(err);
+      }
+      if database::transaction(vec![next]).await.is_err() {
+         refused += 1;
+      }
+   }
+   if refused > 0 {
+      return Err(format!("{refused} changes refused: {err}"));
+   }
+   Ok(())
+}
+
 async fn drain() -> Result<(), String> {
    loop {
       let batch = PENDING.with_borrow_mut(|p| std::mem::take(&mut p.commands));
       if !batch.is_empty() {
-         database::transaction(batch).await?;
+         commit(batch).await?;
          continue;
       }
       let Some(account) = STATE.with_borrow(|s| s.account) else {
@@ -424,9 +467,13 @@ async fn drain() -> Result<(), String> {
 }
 
 pub(super) async fn flush() {
-   if let Err(err) = drain().await {
+   let mut told = false;
+   while let Err(err) = drain().await {
       write(Level::Warn, &format!("message history: {err}"));
-      toast("Could not update message history");
+      if !std::mem::replace(&mut told, true) {
+         toast("Could not update message history");
+      }
+      sleep(RETRY_MS).await;
    }
    PENDING.with_borrow_mut(|p| p.running = false);
 }
