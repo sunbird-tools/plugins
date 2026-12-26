@@ -450,8 +450,8 @@ impl Patterns {
       Ok(Self {
          mention:      Pattern::parse(r"(?<!\\)<a?:(\w+):(\d+)>|(?<![\\<]):(\w+):(?!\d)", global)?,
          code:         Pattern::parse(r"```[\s\S]*?```|`[^`\n]+`", global)?,
-         emoji_link:   Pattern::parse(&cdn_links("emojis", "png|jpe?g|webp|gif"), links)?,
-         sticker_link: Pattern::parse(&cdn_links("stickers", "png|webp|gif|apng|json"), links)?,
+         emoji_link:   Pattern::parse(&cdn_links("emojis", "png|jpe?g|webp|gif|avif"), links)?,
+         sticker_link: Pattern::parse(&cdn_links("stickers", "png|webp|gif|apng|json|avif"), links)?,
          asset:        Pattern::parse(
             r"/(?:emojis|stickers)/(\d{15,22})\.(\w+)",
             PatternFlags::IGNORE_CASE,
@@ -681,7 +681,7 @@ fn emoji_link(emoji: &Emoji, options: &Options) -> String {
    url.push_str(if emoji.animated {
       ".gif?size="
    } else {
-      ".webp?size="
+      ".avif?size="
    });
    url.push_str(options.emoji_size.as_str());
    url.push_str("&name=");
@@ -697,11 +697,12 @@ fn sticker_link(id: u64, sticker: &Sticker, options: &Options) -> String {
    url.push_str(if matches!(sticker.format, StickerFormat::Gif) {
       ".gif?size="
    } else {
-      ".png?size="
+      ".avif?size="
    });
    url.push_str(options.sticker_size.as_str());
    url.push_str("&name=");
    encode_component(&sticker.name, &mut url);
+   url.push_str("&lossless=true");
    options.linked(&sticker.name, url)
 }
 
