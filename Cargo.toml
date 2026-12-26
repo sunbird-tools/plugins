@@ -5,6 +5,7 @@ members  = [
   "keyword-notify",
   "mention-avatars",
   "message-logger",
+  "music-activity-above-games",
   "permissions-viewer",
   "platform-indicators",
   "relationship-notifier",
