@@ -177,15 +177,33 @@ fn look(home: &Path, seen: &mut Option<Seen>) {
    );
 }
 
-/// Whether `file` is a plain `.theme.css` or `.theme.json` name, as Sunbird's
-/// `valid_theme_file` checks.
+/// Sunbird stores a standalone file name or one folder and an entry name.
 fn valid_theme_file(file: &str) -> bool {
+   let plain = |part: &str| {
+      !part.is_empty()
+         && !part.starts_with('.')
+         && !part.ends_with([' ', '.'])
+         && !part.contains(['/', '\\', ':', '\0'])
+   };
+   let (folder, file) = file
+      .split_once('/')
+      .map_or((None, file), |(dir, leaf)| (Some(dir), leaf));
+   if !plain(file) || folder.is_some_and(|dir| !plain(dir)) || file.contains("..") {
+      return false;
+   }
    let lower = file.to_ascii_lowercase();
+   if folder.is_some()
+      && matches!(
+         lower.as_str(),
+         "theme.css" | "main.css" | "index.css" | "theme.json"
+      )
+   {
+      return true;
+   }
    let stem = lower
       .strip_suffix(".theme.css")
       .or_else(|| lower.strip_suffix(".theme.json"));
-   !(file.contains(['/', '\\', ':', '\0']) || file.starts_with('.') || file.contains(".."))
-      && stem.is_some_and(|stem| !stem.is_empty())
+   stem.is_some_and(|stem| !stem.is_empty())
 }
 
 /// Reads theme `file` in `dir`, refusing paths that lead out of it.
@@ -200,11 +218,25 @@ fn read_theme(dir: &Path, file: &str) -> Result<Theme, String> {
       return Err(format!("no theme {file} to read"));
    }
    let text = fs::read_to_string(&path).map_err(|err| format!("reading {file}: {err}"))?;
-   if file.to_ascii_lowercase().ends_with(".theme.json") {
-      css::parse_json(&text)
+   let mut theme = if file.to_ascii_lowercase().ends_with(".json") {
+      css::parse_json(&text)?
    } else {
-      Ok(css::parse_css(&text))
+      css::parse_css(&text)
+   };
+   // Resolve file references before merging Quick CSS, which keeps the
+   // themes root as its base. The picture reader checks containment.
+   if let Some((folder, _)) = file.split_once('/') {
+      for image in theme
+         .image
+         .iter_mut()
+         .chain(theme.images.iter_mut().map(|(_, path)| path))
+      {
+         if !image.starts_with("data:") {
+            *image = format!("{folder}/{image}");
+         }
+      }
    }
+   Ok(theme)
 }
 
 #[cfg(test)]
@@ -212,12 +244,18 @@ mod tests {
    use super::*;
 
    #[test]
-   fn theme_files_stay_plain_names() {
+   fn theme_files_stay_in_their_folder() {
       assert!(valid_theme_file("Glow.theme.css"));
       assert!(valid_theme_file("j.THEME.JSON"));
+      assert!(valid_theme_file("Glow/theme.css"));
+      assert!(valid_theme_file("Glow/blue.theme.json"));
       for bad in [
          "../x.theme.css",
-         "a/b.theme.css",
+         "a/b/c.theme.css",
+         "a/../theme.css",
+         "a\\b/theme.css",
+         "/theme.css",
+         "a/.hidden.theme.css",
          "C:x.theme.css",
          ".theme.css",
          "x.css",
@@ -225,5 +263,27 @@ mod tests {
       ] {
          assert!(!valid_theme_file(bad), "{bad}");
       }
+   }
+
+   #[test]
+   fn folder_images_follow_the_entry_file() {
+      let dir = std::env::temp_dir().join(format!("shader-folder-{}", std::process::id()));
+      fs::create_dir_all(dir.join("Blue")).unwrap();
+      fs::write(
+         dir.join("Blue/theme.css"),
+         "/**\n * @image sky.png\n * @image moon images/moon.jpg\n */",
+      )
+      .unwrap();
+      let css = read_theme(&dir, "Blue/theme.css").unwrap();
+      assert_eq!(css.image.as_deref(), Some("Blue/sky.png"));
+      assert_eq!(css.images[0].1, "Blue/images/moon.jpg");
+      fs::write(
+         dir.join("Blue/theme.json"),
+         r#"{"image":"data:image/png;base64,abc"}"#,
+      )
+      .unwrap();
+      let json = read_theme(&dir, "Blue/theme.json").unwrap();
+      assert_eq!(json.image.as_deref(), Some("data:image/png;base64,abc"));
+      fs::remove_dir_all(dir).unwrap();
    }
 }
