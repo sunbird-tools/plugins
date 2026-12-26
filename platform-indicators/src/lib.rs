@@ -406,18 +406,38 @@ fn presence_id(value: &Json) -> Option<u64> {
       .or_else(|| value.unsigned())
 }
 
+/// The device a session runs on. A console is told by its `os`: Discord's
+/// client types have none for it.
+fn session_platform(session: &Json) -> Option<Platform> {
+   let info = session.get("client_info")?;
+   let named = |key: &str| info.get(key).and_then(|value| value.text());
+   if named("os").is_some_and(|os| matches!(os.as_str(), "playstation" | "xbox")) {
+      return Some(Platform::Embedded);
+   }
+   named("client").and_then(|client| Platform::from_str(&client))
+}
+
+/// Reads the account's own sessions, which is where its own devices come
+/// from: no presence names them.
 fn read_sessions(sessions: &[Json]) {
-   let self_id = STATE.with_borrow(|state| state.self_id);
+   if sessions.is_empty() {
+      return;
+   }
+   // Asked each time, since a start can come before the account is known.
+   let self_id = current_user().or_else(|| STATE.with_borrow(|state| state.self_id));
    let Some(self_id) = self_id else {
       return;
    };
+   STATE.with_borrow_mut(|state| state.self_id = Some(self_id));
    let mut platforms = HashMap::new();
-   let mut status = None;
+   let mut overall = None;
+   let mut active = None;
    for session in sessions {
-      let Some(status_text) = session.get("status").and_then(|status| status.text()) else {
-         continue;
-      };
-      let Some(status_value) = Status::from_str(&status_text) else {
+      let Some(status) = session
+         .get("status")
+         .and_then(|status| status.text())
+         .and_then(|status| Status::from_str(&status))
+      else {
          continue;
       };
       if session
@@ -426,25 +446,26 @@ fn read_sessions(sessions: &[Json]) {
          .as_deref()
          == Some("all")
       {
-         status = Some(status_value);
-      } else if let Some(client) = session
-         .get("client_info")
-         .and_then(|client_info| client_info.get("client"))
-         .and_then(|client| client.text())
-         .and_then(|client| Platform::from_str(&client))
-      {
-         platforms.entry(client).or_insert(status_value);
+         overall = Some(status);
+         continue;
+      }
+      active.get_or_insert(status);
+      if let Some(platform) = session_platform(session) {
+         platforms.entry(platform).or_insert(status);
       }
    }
-   if let Some(status) = status {
-      set_presence(
-         self_id,
-         Some(Presence {
+   // Discord adds the `all` session only when several sessions are active.
+   // One active session is the overall presence itself, and none, as while
+   // invisible, leaves nothing to show.
+   set_presence(
+      self_id,
+      overall.or(active).map(|status| {
+         Presence {
             status: Some(status),
             platforms,
-         }),
-      );
-   }
+         }
+      }),
+   );
 }
 
 /// Reads one presence, returning whose it was.
@@ -633,7 +654,7 @@ struct PlatformIndicators;
 #[sunbird_sdk::plugin(
    grants: [gateway, discord_write, http],
    description: "Shows which devices people are online from: desktop, mobile, web or console",
-   version: "1.0.5",
+   version: "1.0.6",
    author: "yuax",
    tags: Hook,
    settings: Options,
