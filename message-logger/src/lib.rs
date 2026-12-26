@@ -186,6 +186,35 @@ struct Options {
    )]
    ignore_guilds:        String,
    #[setting(
+      key = "keepUsers",
+      title = "Always kept users",
+      description = "User IDs kept even in an ignored channel or server, separated by commas or \
+                     spaces",
+      default = ""
+   )]
+   keep_users:           String,
+   #[setting(
+      key = "keepChannels",
+      title = "Always kept channels",
+      description = "Channel IDs kept even in an ignored server, separated by commas or spaces",
+      default = ""
+   )]
+   keep_channels:        String,
+   #[setting(
+      key = "keepGuilds",
+      title = "Always kept servers",
+      description = "Server IDs separated by commas or spaces",
+      default = ""
+   )]
+   keep_guilds:          String,
+   #[setting(
+      key = "keepListed",
+      title = "Keep only those",
+      description = "Skip everything outside the three lists above",
+      default = false
+   )]
+   keep_listed:          bool,
+   #[setting(
       key = "keepAcrossRestarts",
       title = "Keep history across restarts",
       description = "Save deleted messages and edit history on this device. Turning it off erases \
@@ -450,7 +479,7 @@ impl State {
    }
 }
 
-fn excluded_id(list: &str, id: Option<u64>) -> bool {
+fn listed(list: &str, id: Option<u64>) -> bool {
    id.is_some_and(|id| {
       let id = id.to_string();
       list.split(|c: char| c == ',' || c.is_ascii_whitespace())
@@ -472,10 +501,23 @@ fn excluded(
    guild: Option<u64>,
    bot: Option<bool>,
 ) -> bool {
-   (options.ignore_bots && bot == Some(true))
-      || excluded_id(&options.ignore_users, author)
-      || excluded_id(&options.ignore_channels, channel)
-      || excluded_id(&options.ignore_guilds, guild)
+   if listed(&options.keep_users, author) {
+      return false;
+   }
+   if options.ignore_bots && bot == Some(true) {
+      return true;
+   }
+   // The narrowest list that names the message decides.
+   [
+      ("", &options.ignore_users, author),
+      (&options.keep_channels, &options.ignore_channels, channel),
+      (&options.keep_guilds, &options.ignore_guilds, guild),
+   ]
+   .into_iter()
+   .find_map(|(kept, ignored, id)| {
+      (listed(kept, id) || listed(ignored, id)).then(|| !listed(kept, id))
+   })
+   .unwrap_or(options.keep_listed)
 }
 
 /// Whether the ignore settings hide a kept entry, checked each time one is
@@ -1006,7 +1048,7 @@ fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
       let skipped = if has_author {
          own(&options, author, state.account) || excluded(&options, author, channel, guild, bot)
       } else {
-         excluded(&options, None, channel, guild, None)
+         options.keep_users.is_empty() && excluded(&options, None, channel, guild, None)
       };
       state.ignored.remove(&id);
       if skipped {
@@ -1456,7 +1498,7 @@ struct MessageLogger;
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_write, database],
    description: "Keeps deleted messages and edit history",
-   version: "0.6.0",
+   version: "0.7.0",
    min_sunbird: "2026.12.23.1659",
    author: "amaanq",
    tags: Hook,
@@ -2143,7 +2185,11 @@ impl Plugin for MessageLogger {
          | OptionsKey::IgnoreBots
          | OptionsKey::IgnoreUsers
          | OptionsKey::IgnoreChannels
-         | OptionsKey::IgnoreGuilds => redraw(None),
+         | OptionsKey::IgnoreGuilds
+         | OptionsKey::KeepUsers
+         | OptionsKey::KeepChannels
+         | OptionsKey::KeepGuilds
+         | OptionsKey::KeepListed => redraw(None),
          _ => {},
       }
    }
@@ -2587,6 +2633,38 @@ fn define_settings() {
          title:       "Ignored servers".to_owned(),
          description: Some("Server IDs separated by commas or spaces".to_owned()),
          kind:        Kind::Text(String::new()),
+      },
+      Spec {
+         key:         "keepUsers".to_owned(),
+         title:       "Always kept users".to_owned(),
+         description: Some(
+            "User IDs kept even in an ignored channel or server, separated by commas or spaces"
+               .to_owned(),
+         ),
+         kind:        Kind::Text(String::new()),
+      },
+      Spec {
+         key:         "keepChannels".to_owned(),
+         title:       "Always kept channels".to_owned(),
+         description: Some(
+            "Channel IDs kept even in an ignored server, separated by commas or spaces".to_owned(),
+         ),
+         kind:        Kind::Text(String::new()),
+      },
+      Spec {
+         key:         "keepGuilds".to_owned(),
+         title:       "Always kept servers".to_owned(),
+         description: Some("Server IDs separated by commas or spaces".to_owned()),
+         kind:        Kind::Text(String::new()),
+      },
+      Spec {
+         key:         "keepListed".to_owned(),
+         title:       "Keep only those".to_owned(),
+         description: Some("Skip everything outside the three lists above".to_owned()),
+         kind:        Kind::Switch(SwitchSpec {
+            default: false,
+            holds:   None,
+         }),
       },
       Spec {
          key:         "keepAcrossRestarts".to_owned(),
