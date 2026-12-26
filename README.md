@@ -6,6 +6,7 @@ Larger [Sunbird](https://github.com/sunbird-tools/sunbird) plugins, built here a
 |---|---|
 | [`fakenitro`](fakenitro) | Unlocks Nitro stream quality, themes and app icons, sends custom emojis and stickers as links, and renders fake emojis, stickers, and GIFs as real ones |
 | [`gif-provider-switcher`](gif-provider-switcher) | Searches GIFs on Tenor, Giphy, or Klipy |
+| [`hdr-stream-fix`](hdr-stream-fix) | Fixes black highlights when streaming an HDR screen on Windows x64 |
 | [`keyword-notify`](keyword-notify) | Notifies you when someone says one of your keywords or regexes in the servers you pick |
 | [`mention-avatars`](mention-avatars) | Shows avatars in user mentions and role icons in role mentions on Windows x64 and Apple silicon Macs |
 | [`message-logger`](message-logger) | Keeps deleted messages and edit history |
