@@ -1,0 +1,9 @@
+{
+  "description": "Shows which devices people are online from: desktop, mobile, web or console",
+  "version": "1.0.6",
+  "author": "yuax",
+  "name": "platform-indicators",
+  "format": "wasm",
+  "sha256": "e8ca7c5b1458b1fb9480dfddce1932eb37459e40ecf6d7b68d615a42a58fa038",
+  "crc32": 2191505079
+}
