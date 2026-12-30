@@ -1,0 +1,19 @@
+{
+  "description": "Shows avatars in user mentions and role icons in role mentions",
+  "version": "0.1.1",
+  "author": "Ven, SerStars (Vencord)",
+  "platform": [
+    "windows-x86_64",
+    "macos-arm64"
+  ],
+  "warning": "Downloads and runs native code inside Discord to draw avatars and role icons in mentions",
+  "min-sunbird": "2026.12.06.2239",
+  "name": "mention-avatars",
+  "format": "wasm",
+  "sha256": "730edbfe4b6acbb2bb3764d9e524da7b76420ac7d88b080484f095457d7a1822",
+  "crc32": 3414027871,
+  "native": {
+    "mention-avatars-macos-arm64.dylib": "fc82d944478d3037c7e4357b1a9e7d6621c9ba1b674b6336863054e77a6c8df4",
+    "mention-avatars-windows-x86_64.dll": "04464964a99f3ef3ee539e0dc7ea9ac5aa4890ab35ec01dd46bef2b9f58c554f"
+  }
+}
