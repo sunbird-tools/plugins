@@ -8,7 +8,7 @@ Larger [Sunbird](https://github.com/sunbird-tools/sunbird) plugins, built here a
 | [`gif-provider-switcher`](gif-provider-switcher) | Searches GIFs on Tenor, Giphy, or Klipy |
 | [`keyword-notify`](keyword-notify) | Notifies you when someone says one of your keywords or regexes in the servers you pick |
 | [`mention-avatars`](mention-avatars) | Shows avatars in user mentions and role icons in role mentions on Windows x64 and Apple silicon Macs |
-| [`message-logger`](message-logger) | Keeps deleted messages and edit history |
+| [`message-logger`](message-logger) | Keeps deleted messages and edit history, with a log viewer, export and archiving |
 | [`permissions-viewer`](permissions-viewer) | Shows someone's roles and permissions on a server and in a channel |
 | [`platform-indicators`](platform-indicators) | Shows which devices people are online from: desktop, mobile, web or console |
 | [`relationship-notifier`](relationship-notifier) | Notifies you when you lose a friend, a friend request, a server or a group |

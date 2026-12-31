@@ -1,6 +1,43 @@
-/// Plain text for hosts that cannot draw Discord markup themselves.
-mod markup;
+//! A Sunbird plugin that keeps the messages Discord would take away: deleted
+//! messages stay in chat, marked, and edited ones keep their earlier versions.
+//!
+//! # Parts
+//!
+//! - this module: the hooks Sunbird calls, the settings, what is held in
+//!   memory, and everything drawn in chat
+//! - `history`: the database and the single queue that writes to it
+//! - `archive`: writes saved rows to Sunbird's exports folder
+//! - `viewer`: the message log dialog
+//! - `dates`, `text`, `markup`: pure helpers, also compiled by the host tests
+//!
+//! # How a message gets from the gateway to a file
+//!
+//! "Phoenix" is Discord's native client, whose message store and caches this
+//! plugin reads.
+//!
+//! 1. `MESSAGE_CREATE` passes through `Hook::Create`, which holds a copy of the
+//!    message in memory (`State::seen`).
+//! 2. `MESSAGE_UPDATE` adds the replaced text to that entry. `MESSAGE_DELETE`
+//!    marks it deleted and is dropped, so Phoenix never removes the message,
+//!    unless the settings say to let it go. Messages from before this plugin
+//!    saw them are read from Phoenix's store.
+//! 3. While "Keep history across restarts" is on, an entry that gained history
+//!    is marked dirty, and `history::drain` writes it to the database. Messages
+//!    without history are never written.
+//! 4. At start and hourly, `history::drain` deletes rows past the days to keep,
+//!    or with "Archive instead of deleting" has `archive::write` put them in a
+//!    file first and only then deletes them.
+//!
+//! On the way back, saved rows are read when a message is drawn, when a page of
+//! channel history arrives (which gets its deleted messages merged back in) and
+//! when the message log is open.
+
+mod archive;
+mod dates;
 mod history;
+mod markup;
+mod text;
+mod viewer;
 
 use std::{
    cell::{
@@ -53,9 +90,7 @@ use sunbird::plugin::{
    },
    settings::{
       Kind,
-      Select,
       Spec,
-      SwitchSpec,
    },
    storage,
    stores::{
@@ -105,8 +140,25 @@ use sunbird_sdk::{
    MenuRow,
 };
 
+use crate::{
+   archive::archiving,
+   dates::{
+      DAY,
+      civil,
+      whole_days,
+   },
+   text::{
+      after,
+      blank,
+      escape,
+      listed,
+   },
+};
+
+/// The settings page. Buttons on it are added by [`define_settings`].
 #[derive(sunbird_sdk::Settings)]
 struct Options {
+   /// How a deleted message is marked.
    #[setting(
       key = "deleteStyle",
       title = "Delete style",
@@ -114,6 +166,7 @@ struct Options {
       default = DeleteStyle::Text
    )]
    delete_style:         DeleteStyle,
+   /// Keep deleted messages. Off lets new deletes through.
    #[setting(
       key = "keepDeleted",
       title = "Keep deleted messages",
@@ -121,6 +174,7 @@ struct Options {
       default = true
    )]
    keep_deleted:         bool,
+   /// Fold deleted messages into one row.
    #[setting(
       key = "collapseDeleted",
       title = "Collapse deleted messages",
@@ -128,13 +182,17 @@ struct Options {
       default = false
    )]
    collapse_deleted:     bool,
+   /// Record and show earlier versions. Off records nothing new and stops
+   /// showing the old in chat, without erasing it.
    #[setting(
       key = "keepEdits",
       title = "Keep edit history",
-      description = "Show earlier versions under edited messages",
+      description = "Record earlier versions of edited messages and show them. Turning it off \
+                     keeps what was already recorded",
       default = true
    )]
    keep_edits:           bool,
+   /// Put attachments an edit removed back on the message.
    #[setting(
       key = "keepAttachments",
       title = "Keep removed attachments",
@@ -142,6 +200,7 @@ struct Options {
       default = true
    )]
    keep_attachments:     bool,
+   /// Draw earlier versions in chat, not only in the edit history dialog.
    #[setting(
       key = "inlineEdits",
       title = "Show edits in chat",
@@ -150,6 +209,7 @@ struct Options {
       default = true
    )]
    inline_edits:         bool,
+   /// Skip messages from bot accounts.
    #[setting(
       key = "ignoreBots",
       title = "Ignore bots",
@@ -157,6 +217,7 @@ struct Options {
       default = true
    )]
    ignore_bots:          bool,
+   /// Skip messages sent by the signed-in account.
    #[setting(
       key = "ignoreSelf",
       title = "Ignore my messages",
@@ -164,6 +225,7 @@ struct Options {
       default = false
    )]
    ignore_self:          bool,
+   /// Author IDs to skip, read by [`listed`].
    #[setting(
       key = "ignoreUsers",
       title = "Ignored users",
@@ -171,6 +233,7 @@ struct Options {
       default = ""
    )]
    ignore_users:         String,
+   /// Channel IDs to skip, read by [`listed`].
    #[setting(
       key = "ignoreChannels",
       title = "Ignored channels",
@@ -178,6 +241,7 @@ struct Options {
       default = ""
    )]
    ignore_channels:      String,
+   /// Server IDs to skip, read by [`listed`].
    #[setting(
       key = "ignoreGuilds",
       title = "Ignored servers",
@@ -185,6 +249,7 @@ struct Options {
       default = ""
    )]
    ignore_guilds:        String,
+   /// Save history to the database. Turning it off erases every account's rows.
    #[setting(
       key = "keepAcrossRestarts",
       title = "Keep history across restarts",
@@ -193,6 +258,7 @@ struct Options {
       default = false
    )]
    keep_across_restarts: bool,
+   /// Refuse replacements that hide a message by reusing its ID as a nonce.
    #[setting(
       key = "blockSilent",
       title = "Block silent deletes",
@@ -201,107 +267,213 @@ struct Options {
       default = true
    )]
    block_silent:         bool,
+   /// Write expiring rows to a file before deleting them. See [`archiving`].
+   #[setting(
+      key = "archiveOld",
+      title = "Archive instead of deleting",
+      description = "Once saved history reaches twice the days to keep, move everything past \
+                     those days into a file in Sunbird's exports folder. Turning this off deletes \
+                     that history instead. Clearing saved history leaves the files. Needs history \
+                     kept across restarts. Desktop only",
+      default = false
+   )]
+   archive_old:          bool,
+   /// Age in days at which saved rows expire, 0 for never. Read through
+   /// [`whole_days`].
    #[setting(
       key = "daysToKeep",
       title = "Days to keep saved history",
-      description = "0 keeps saved history until you clear it",
+      description = "0 keeps saved history until you clear it. A change applies at the next start \
+                     or hourly check",
       default = 30.0
    )]
    days_to_keep:         f64,
+   /// Toast when a silent delete is blocked.
+   #[setting(
+      key = "toastSilentDelete",
+      title = "Notify about silent deletes",
+      description = "Show a notice when a silent delete is blocked",
+      default = true
+   )]
+   toast_silent_delete:  bool,
+   /// Toast when history from an earlier version cannot be imported.
+   #[setting(
+      key = "toastImportFailed",
+      title = "Notify when old history can't be imported",
+      description = "Show a notice when history saved by an earlier version can't be imported",
+      default = true
+   )]
+   toast_import_failed:  bool,
+   /// Toast when a database write or an archive fails.
+   #[setting(
+      key = "toastSaveFailed",
+      title = "Notify when history can't be saved",
+      description = "Show a notice when changes to saved history, or an archive, can't be written",
+      default = true
+   )]
+   toast_save_failed:    bool,
 }
 
+/// The tag Sunbird hands back to say which registration it is calling for.
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
+   /// Earlier versions under a message, where there is no place above it.
    History,
+   /// The "Deleted" line under a message.
    Deleted,
+   /// `MESSAGE_CREATE`, before Phoenix reads it.
    Create,
+   /// `MESSAGE_UPDATE`, before Phoenix reads it.
    Update,
+   /// `MESSAGE_DELETE`, before Phoenix reads it.
    Delete,
+   /// `MESSAGE_DELETE_BULK`, before Phoenix reads it.
    Bulk,
+   /// The gateway's `READY`: the account and DM channels may have changed.
    Ready,
+   /// The answer to a fetch of channel history.
    MessagesGet,
+   /// The answer to a delete made by this client.
    DeleteConfirm,
+   /// Deferred: put a deleted message back after Phoenix removed it.
    Restore,
+   /// Deferred: look up the names a message's earlier versions mention.
    Names,
+   /// The "Clear Message History" menu row and "Clear history" toolbar button.
    ClearHistory,
+   /// The "Toggle Deleted Highlight" menu row.
    ToggleHighlight,
+   /// The "Clear Message Log" row on a channel or person.
    ClearChat,
+   /// Deferred: read which DM channel belongs to whom.
    Dms,
+   /// Deferred: read a message deleted before this plugin saw it.
    Fill,
+   /// Red text on a deleted message.
    DeletedText,
+   /// Earlier versions above a message.
    Edits,
+   /// The red overlay over a deleted message's row.
    Row,
+   /// The edit history dialog and its version tabs.
    HistoryTabs,
+   /// A click on Discord's "(edited)" mark.
    EditedClick,
+   /// Discord's hover toolbar, hidden on deleted messages.
    Toolbar,
+   /// Pictures of a deleted message, drawn gray.
    Media,
+   /// Deferred: run the write queue.
    Persist,
+   /// Deferred: deal with expired history, hourly.
    Prune,
+   /// The message log dialog and its contents.
+   Logs,
+   /// The log's "Load more" button.
+   LogsMore,
 }
 
+/// The choices of the "Delete style" setting.
 #[derive(Clone, Copy, Default, PartialEq, Eq, sunbird_sdk::Choice)]
 enum DeleteStyle {
+   /// Red message text.
    #[default]
    #[choice(value = "text", label = "Red text")]
    Text,
+   /// A translucent red row, where the client can draw one.
    #[choice(value = "overlay", label = "Red overlay")]
    Overlay,
 }
 
+/// Discord's danger red, as ARGB.
 const RED: u32 = 0xFFF23F43;
-/// Vencord's overlay, Discord's red-430 at 15%.
+/// Discord's red-430 at 15%, faint enough to read the message through, as ARGB.
 const RED_OVERLAY: u32 = 0x26F0_4747;
+/// Discord's warning yellow, for silent deletes, as ARGB.
 const YELLOW: u32 = 0xFFF0B232;
+/// Milliseconds from the Unix epoch to 2015, where snowflake timestamps start.
 const DISCORD_EPOCH: u64 = 1_420_070_400_000;
 /// A send nonce is made at send time, so one older than this is an existing
 /// message's id being reused to hide the message behind a placeholder. A
 /// retry after a network failure is the one legitimate case, and 30 seconds
 /// keeps those while catching every target that is not seconds old.
 const NONCE_GRACE_MS: u64 = 30_000;
+/// The most messages held in memory, and the bound on [`State`]'s other
+/// collections.
 const LIMIT: usize = 8192;
+/// The most earlier versions kept per message, dropping the oldest.
 const CHANGES_LIMIT: usize = 50;
+/// How long Phoenix gets to remove a message before it is put back.
 const RESTORE_DELAY_MS: u32 = 300;
+/// Prefix of the storage keys, one per account, that held history before the
+/// database.
 const SAVED: &str = "history:";
-const DAY: u64 = 86_400_000;
 
+/// What is kept of an attachment.
 #[derive(Clone, Debug, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
 struct AttachmentData {
+   /// The attachment's snowflake.
    id:       u64,
+   /// The name it was uploaded with.
    filename: String,
 }
 
+/// Something an edit took away from a message.
 #[derive(Clone, Debug, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
 struct Change {
+   /// The replaced content, or the names of removed attachments.
    text:    String,
+   /// Whether `text` names removed attachments.
    removed: bool,
+   /// When the edit arrived, in ms since the Unix epoch.
    at:      u64,
 }
 
+/// What is known about one message. It has history, and is worth saving, once
+/// it is deleted or has a change. Saved rows and archives hold it as JSON, so
+/// renaming a field loses saved data.
 #[derive(Clone, Debug, Default, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
 struct Entry {
+   /// The current text, or the last one before the delete.
    #[json(default)]
    content:     String,
+   /// The attachments of the current text.
    #[json(default)]
    attachments: Vec<AttachmentData>,
+   /// Earlier versions, oldest first, at most [`CHANGES_LIMIT`].
    #[json(default)]
    changes:     Vec<Change>,
+   /// When it was deleted, in ms since the Unix epoch.
    deleted_at:  Option<u64>,
+   /// Set along with `deleted_at` when the delete was a silent one.
    #[json(default)]
    silent_at:   Option<u64>,
+   /// Unknown for a delete that named none.
    channel:     Option<u64>,
+   /// None in a DM, and when not yet known.
    guild:       Option<u64>,
+   /// Unknown until a copy of the message is seen.
    author:      Option<u64>,
+   /// Whether the author is a bot, None if unknown.
    #[json(default)]
    bot:         Option<bool>,
+   /// The message's JSON without what a restore never draws (see
+   /// [`slim_json`]). Needed to show it again.
    message:     Option<String>,
 }
 
 thread_local! {
+   /// The signed-in account's messages.
    static STATE: RefCell<State> = RefCell::new(State::new());
+   /// Gateway registrations, held because dropping one ends it.
    static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
+   /// HTTP response registrations, held likewise.
    static INTERCEPTORS: RefCell<Vec<sunbird::plugin::discord::Interceptor>> = const { RefCell::new(Vec::new()) };
+   /// Draws [`Hook::History`].
    static HISTORY: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   /// Draws [`Hook::Deleted`].
    static DELETED: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   /// Turns deleted text red, where the client can.
    static DELETED_TEXT: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    /// Earlier versions above the content, where the client draws them.
    static EDITS: RefCell<Option<Decorator>> = const { RefCell::new(None) };
@@ -317,14 +489,17 @@ thread_local! {
    /// Placeholder messages a silent replace created, which should disappear
    /// normally rather than being kept as deleted.
    static PLACEHOLDERS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+   /// Menu rows and buttons, held because dropping one removes it.
    static MENU: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
    /// Deleted messages shown without their highlight.
    static PLAIN: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
    /// Each person's DM channel, for the Clear Message Log row on people.
    static DMS: RefCell<HashMap<u64, u64>> = RefCell::new(HashMap::new());
+   /// The open edit history.
    static DIALOG: RefCell<Option<HistoryDialog>> = const { RefCell::new(None) };
    /// Clicks on Discord's own "(edited)" mark, which open the edit history.
    static EDITED_CLICK: RefCell<Option<Mounted>> = const { RefCell::new(None) };
+   /// Mention names looked up so far.
    static NAMES: RefCell<Names> = RefCell::new(Names::default());
    /// Whether the host draws Discord markup under messages, naming mentions
    /// and dating timestamps itself.
@@ -351,6 +526,7 @@ struct Names {
 const NAMES_LIMIT: usize = 4096;
 
 impl Names {
+   /// Names held, across all four maps.
    fn len(&self) -> usize {
       self.users.len() + self.nicks.len() + self.channels.len() + self.roles.len()
    }
@@ -380,19 +556,29 @@ impl markup::Names for InGuild<'_> {
    }
 }
 
+/// All that is kept of an ignored message, enough to filter its delete.
 struct IgnoredMeta {
+   /// The sender, if the message had one.
    author: Option<u64>,
+   /// Whether the sender is a bot.
    bot:    bool,
 }
 
+/// What is held in memory, thrown away on an account switch.
 struct State {
+   /// Messages by ID, at most [`LIMIT`].
    seen:    HashMap<u64, Entry>,
+   /// IDs whose saved row has been merged into `seen`, or erased by the user,
+   /// so it may be overwritten or deleted.
    checked: HashSet<u64>,
+   /// Messages the ignore settings skipped, by ID.
    ignored: HashMap<u64, IgnoredMeta>,
+   /// The signed-in user, None until known.
    account: Option<u64>,
 }
 
 impl State {
+   /// The entry for `id`, made empty if missing, evicting others when full.
    fn slot(&mut self, id: u64) -> &mut Entry {
       if !self.seen.contains_key(&id) && self.seen.len() >= LIMIT {
          self.evict();
@@ -450,14 +636,7 @@ impl State {
    }
 }
 
-fn excluded_id(list: &str, id: Option<u64>) -> bool {
-   id.is_some_and(|id| {
-      let id = id.to_string();
-      list.split(|c: char| c == ',' || c.is_ascii_whitespace())
-         .any(|value| value == id)
-   })
-}
-
+/// Whether this is Windows, Linux or macOS, not a phone.
 fn desktop() -> bool {
    matches!(
       running_on(),
@@ -465,6 +644,8 @@ fn desktop() -> bool {
    )
 }
 
+/// Whether the bot, user, channel or server ignore settings match. `ignoreSelf`
+/// is separate, see [`own`].
 fn excluded(
    options: &Options,
    author: Option<u64>,
@@ -473,9 +654,9 @@ fn excluded(
    bot: Option<bool>,
 ) -> bool {
    (options.ignore_bots && bot == Some(true))
-      || excluded_id(&options.ignore_users, author)
-      || excluded_id(&options.ignore_channels, channel)
-      || excluded_id(&options.ignore_guilds, guild)
+      || listed(&options.ignore_users, author)
+      || listed(&options.ignore_channels, channel)
+      || listed(&options.ignore_guilds, guild)
 }
 
 /// Whether the ignore settings hide a kept entry, checked each time one is
@@ -487,6 +668,8 @@ fn excluded_entry(options: &Options, entry: &Entry, account: Option<u64>) -> boo
       || excluded(options, entry.author, entry.channel, entry.guild, entry.bot)
 }
 
+/// Whether a live message is not to be kept: ephemeral, or matching
+/// [`excluded`].
 fn ignored(options: &Options, message: &Message) -> bool {
    let author = message.author();
    message.flags().contains(MessageFlags::EPHEMERAL)
@@ -540,6 +723,7 @@ const UNUSED_FIELDS: [&str; 10] = [
    "call",
 ];
 
+/// Profile decorations on an author, dropped like [`UNUSED_FIELDS`].
 const UNUSED_AUTHOR_FIELDS: [&str; 5] = [
    "avatar_decoration_data",
    "collectibles",
@@ -575,6 +759,8 @@ fn slim_json(message: &Message, previous: Option<&str>) -> Option<String> {
    Some(copy.to_text())
 }
 
+/// A snapshot's `edited_timestamp`, with `Z` written as `+00:00` so two of them
+/// order as strings.
 fn edited_timestamp(snapshot: &str) -> Option<String> {
    let ts = sunbird::plugin::json::Value::parse(snapshot)?
       .get("edited_timestamp")?
@@ -586,6 +772,8 @@ fn edited_timestamp(snapshot: &str) -> Option<String> {
    }
 }
 
+/// Holds a copy of a message, unless a newer one is already held. Returns
+/// whether it changed an entry that has history, which then needs saving.
 fn remember(message: &Message, options: &Options) -> bool {
    let (Some(id), Some(content), Some(snapshot)) =
       (message.id(), message.content(), slim_json(message, None))
@@ -628,6 +816,7 @@ fn remember(message: &Message, options: &Options) -> bool {
    })
 }
 
+/// When the entry last gained history, in ms, or 0. Expiry goes by this.
 fn last_at(entry: &Entry) -> u64 {
    let mut at = entry.deleted_at.unwrap_or(0);
    for change in &entry.changes {
@@ -636,10 +825,13 @@ fn last_at(entry: &Entry) -> u64 {
    at
 }
 
+/// Whether the entry is deleted or edited. Only these are saved, listed or
+/// cleared.
 fn has_history(entry: &Entry) -> bool {
    entry.deleted_at.is_some() || !entry.changes.is_empty()
 }
 
+/// The nonce, if it is a number.
 fn message_nonce(message: &Message) -> Option<u64> {
    message.nonce()?.parse().ok()
 }
@@ -648,13 +840,11 @@ fn message_nonce(message: &Message) -> Option<u64> {
 /// formatting, sent silently.
 fn placeholder(message: &Message) -> bool {
    message.flags().contains(MessageFlags::SUPPRESS_NOTIFICATIONS)
-      && message.content().is_some_and(|content| {
-         content
-            .chars()
-            .all(|c| c.is_whitespace() || matches!(c, '*' | '_' | '~' | '`'))
-      })
+      && message.content().is_some_and(|content| blank(&content))
 }
 
+/// The time in ms a snowflake was made, None if it is more than a minute in the
+/// future.
 fn snowflake_at(id: u64) -> Option<u64> {
    let at = DISCORD_EPOCH.checked_add(id >> 22)?;
    // A sender's clock can be ahead of this one; a minute of slack still keeps
@@ -718,19 +908,8 @@ fn mark_silent(id: u64, channel: Option<u64>) -> bool {
    marked
 }
 
-fn cutoff(options: &Options) -> u64 {
-   let days = if options.days_to_keep.is_finite() {
-      options.days_to_keep.max(0.0).floor() as u64
-   } else {
-      30
-   };
-   if days > 0 {
-      now().saturating_sub(days.saturating_mul(DAY))
-   } else {
-      0
-   }
-}
-
+/// Records the signed-in account. A change drops everything held for the last
+/// one, after queuing its unsaved history.
 fn bind(id: Option<u64>) {
    let Some(id) = id else { return };
    let old = STATE.with_borrow(|state| state.account);
@@ -746,10 +925,13 @@ fn bind(id: Option<u64>) {
       NAMES.set(Names::default());
       FOLD.take();
       DIALOG.take();
+      viewer::close();
    }
    STATE.with_borrow_mut(|state| state.account = Some(id));
 }
 
+/// [`bind`]s whoever is signed in now. Hooks call it first, since a switch
+/// announces nothing.
 fn read_account() {
    bind(current_user());
 }
@@ -759,6 +941,7 @@ fn local(at: u64) -> u64 {
    at.saturating_add_signed(i64::from(local_offset(at).unwrap_or(0)) * 1000)
 }
 
+/// `HH:MM` in local time.
 fn clock(at: u64) -> String {
    let secs = local(at) / 1000;
    let hour = (secs / 3600) % 24;
@@ -775,32 +958,28 @@ fn when(at: u64) -> String {
       0 => format!("Today at {time}"),
       1 => format!("Yesterday at {time}"),
       _ => {
-         // Days since 1970 to a civil date, after Howard Hinnant's
-         // `civil_from_days`.
-         let z = days(at) + 719_468;
-         let (era, doe) = (z / 146_097, z % 146_097);
-         let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-         let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-         let mp = (5 * doy + 2) / 153;
-         let day = doy - (153 * mp + 2) / 5 + 1;
-         let month = if mp < 10 { mp + 3 } else { mp - 9 };
-         let year = yoe + era * 400 + u64::from(month <= 2);
+         // A u64 of milliseconds is far fewer days than i64 holds.
+         let (year, month, day) = civil(days(at) as i64);
          format!("{month:02}/{day:02}/{year} {time}")
       },
    }
 }
 
-/// The edit history dialog: the column the shown version goes in, that
-/// version, and every version's text.
+/// The open edit history.
 struct HistoryDialog {
+   /// Closes the dialog when dropped.
    _dialog:  Mounted,
+   /// Holds the tabs and `shown`.
    column:   Node,
+   /// The version on screen.
    shown:    Node,
+   /// Every version's markup, oldest first.
    versions: Vec<String>,
 }
 
-/// Opens Vencord's Message Edit History on message `id`: a tab for each
-/// version by when it was sent or edited, the newest picked.
+/// Opens the edit history of message `id`: a tab per version, labelled with
+/// when it was sent or edited, the newest picked. Runs on a click on Discord's
+/// "(edited)" mark.
 fn show_history(id: u64) {
    let options = Options::load();
    if !options.keep_edits {
@@ -857,7 +1036,7 @@ fn show_history(id: u64) {
       let shown = Node::create_markup(tag, &versions[newest].1)?;
       column.insert(&tabs, None);
       column.insert(&shown, None);
-      // No buttons, so no Close: Vencord's has only the header's.
+      // An empty footer takes the place of Close; the header already has one.
       let footer = Node::create(
          tag,
          &Component::Row(Stack {
@@ -911,30 +1090,6 @@ fn pick_version(at: &str) {
    });
 }
 
-/// `text` with Discord's markdown and token characters escaped, for names
-/// shown as they are.
-fn escape(text: &str) -> String {
-   let mut out = String::with_capacity(text.len());
-   for c in text.chars() {
-      if "\\*_~|`<>[]#-:@".contains(c) {
-         out.push('\\');
-      }
-      out.push(c);
-   }
-   out
-}
-
-/// `text` then `note`, on a line of its own after a heading, subtext or code
-/// block, which would otherwise draw it in their style.
-fn after(text: &str, note: &str) -> String {
-   let last = text.lines().last().unwrap_or_default().trim();
-   if last.starts_with('#') || last.starts_with("-# ") || last.ends_with("```") {
-      format!("{text}\n{note}")
-   } else {
-      format!("{text} · {note}")
-   }
-}
-
 /// The edit history as Discord markup, each version with when it changed in
 /// the reader's own time zone.
 fn history_markup(entry: &Entry) -> String {
@@ -955,6 +1110,8 @@ fn history_markup(entry: &Entry) -> String {
       .join("\n")
 }
 
+/// [`history_markup`] in plain text, for clients without markup. Times are
+/// formatted here.
 fn history_text(entry: &Entry, names: &impl markup::Names) -> String {
    let at = now();
    entry
@@ -980,6 +1137,8 @@ fn history_text(entry: &Entry, names: &impl markup::Names) -> String {
       .join("\n")
 }
 
+/// Marks a message deleted, keeping it. Returns false when the delete should go
+/// ahead, because an ignore setting matches.
 fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
    let options = Options::load();
    let marked = STATE.with_borrow_mut(|state| {
@@ -1066,7 +1225,8 @@ async fn cached(id: u64, channel: Option<u64>) -> Option<Entry> {
       .and_then(|text| entry_from_json(id, &text))
 }
 
-/// What [`remember`] keeps of a message, from its JSON.
+/// What [`remember`] keeps of a message, from its JSON. None unless it is
+/// message `id` with a timestamp and an author.
 fn entry_from_json(id: u64, text: &str) -> Option<Entry> {
    let copy = sunbird::plugin::json::Value::parse(text)?;
    if copy.get("id")?.unsigned()? != id {
@@ -1261,6 +1421,18 @@ fn redraw(id: impl Into<Option<u64>>) {
    }
 }
 
+/// The `MESSAGE_DELETE` payload [`take_down`] sends.
+#[derive(sunbird_sdk::ToJson)]
+struct DeleteEvent {
+   /// Message ID.
+   id:         String,
+   /// Channel it is in.
+   channel_id: String,
+   /// Left out in a DM or when unknown.
+   #[json(skip_if_none)]
+   guild_id:   Option<String>,
+}
+
 /// Takes a kept copy of a deleted message out of Phoenix's store. The plugin
 /// dropped the delete that would have done it, and a queued one reaches no
 /// plugin, so it is not kept again.
@@ -1268,8 +1440,12 @@ fn take_down(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
    let Some(channel) = channel else {
       return false;
    };
-   let guild = guild.map_or_else(String::new, |guild| format!(r#","guild_id":"{guild}""#));
-   let delete = format!(r#"{{"id":"{id}","channel_id":"{channel}"{guild}}}"#);
+   let delete = DeleteEvent {
+      id:         id.to_string(),
+      channel_id: channel.to_string(),
+      guild_id:   guild.map(|guild| guild.to_string()),
+   }
+   .to_json();
    let queued = enqueue(Event::MessageDelete.name(), &delete).is_ok();
    if !queued {
       write(Level::Warn, "Could not take down a kept message");
@@ -1279,9 +1455,11 @@ fn take_down(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
 
 /// What [`forget`] found for a message.
 enum Forgotten {
+   /// No history to drop.
    Nothing,
    /// Still on the server, so its text stays for the next edit to be logged against.
    Live,
+   /// The entry is gone, and these say where the message was.
    Deleted {
       channel: Option<u64>,
       guild:   Option<u64>,
@@ -1295,13 +1473,15 @@ fn forget(id: u64) -> Forgotten {
       let Some(entry) = state.seen.get_mut(&id).filter(|entry| has_history(entry)) else {
          return Forgotten::Nothing;
       };
+      // From here memory is what counts, even if the saved row was never read:
+      // reading it later would bring back what was just cleared.
+      state.checked.insert(id);
       if entry.deleted_at.is_none() {
          entry.changes.clear();
          return Forgotten::Live;
       }
       let (channel, guild) = (entry.channel, entry.guild);
       state.seen.remove(&id);
-      state.checked.insert(id);
       Forgotten::Deleted { channel, guild }
    });
    match forgotten {
@@ -1318,12 +1498,15 @@ fn forget(id: u64) -> Forgotten {
    forgotten
 }
 
+/// [`forget`]s message `id` and saves that.
 fn remove(id: u64) {
    if !matches!(forget(id), Forgotten::Nothing) {
       history::changed(id);
    }
 }
 
+/// The "Clear saved history" button: forgets the history held in memory and
+/// erases the database. Archives and exports stay.
 fn clear_saved() {
    let ids = STATE.with_borrow(|state| {
       state
@@ -1339,6 +1522,8 @@ fn clear_saved() {
    history::clear();
 }
 
+/// A menu row that shows only where [`Plugin::action_visible`] or its like says
+/// so.
 fn conditional(label: &str, icon: Option<Icon>, danger: bool) -> MessageAction {
    MessageAction {
       row:         Choice {
@@ -1352,16 +1537,15 @@ fn conditional(label: &str, icon: Option<Icon>, danger: bool) -> MessageAction {
    }
 }
 
+/// Adds a message menu row, None where the client has no such menu.
 fn add_menu_row(tag: Hook, label: &str, icon: Option<Icon>, danger: bool) -> Option<Action> {
    add_message_action(tag.into(), &conditional(label, icon, danger))
    .inspect_err(|err| write(Level::Warn, &format!("message menu is unavailable ({err:?})")))
    .ok()
 }
 
-fn query_pairs(request: &DiscordRequest) -> Vec<(String, String)> {
-   request.query.clone()
-}
-
+/// The kept deleted messages that belong in `page`, a fetch of the channel's
+/// history whose `query` says which stretch it covers. Loads saved ones first.
 async fn deleted_in(
    channel_id: u64,
    page: &[sunbird::plugin::json::Value],
@@ -1430,7 +1614,7 @@ async fn deleted_in(
                return false;
             }
             let at = **id;
-            (low.is_none() || at > low.unwrap()) && (high.is_none() || at < high.unwrap())
+            low.is_none_or(|low| at > low) && high.is_none_or(|high| at < high)
          })
          .filter_map(|(_, entry)| {
             entry
@@ -1442,6 +1626,7 @@ async fn deleted_in(
    })
 }
 
+/// Orders messages by ID, newest first, as Discord sends a page.
 fn newest_first(
    a: &sunbird::plugin::json::Value,
    b: &sunbird::plugin::json::Value,
@@ -1451,12 +1636,13 @@ fn newest_first(
    b_id.cmp(&a_id)
 }
 
+/// The plugin. Its state lives in thread locals.
 struct MessageLogger;
 
 #[sunbird_sdk::plugin(
-   grants: [rewrite, discord_write, database],
+   grants: [rewrite, discord_write, database, files],
    description: "Keeps deleted messages and edit history",
-   version: "0.6.0",
+   version: "0.7.0",
    min_sunbird: "2026.12.23.1659",
    author: "amaanq",
    tags: Hook,
@@ -1515,7 +1701,7 @@ impl Plugin for MessageLogger {
             Some(Icon::Mana("Eye".to_owned())),
             false,
          ),
-         // Mana has no history icon, Vencord's mark, so its clock stands in.
+         // Mana has no history icon, so its clock stands for history.
          add_menu_row(
             Hook::ClearHistory,
             "Clear Message History",
@@ -1528,7 +1714,7 @@ impl Plugin for MessageLogger {
          )
          .ok(),
       ];
-      // Chats, not servers, as Vencord has it.
+      // Channels and people only. A server has no single chat to clear.
       for target in [MenuTarget::Channel, MenuTarget::User] {
          // Every row of a phone's channel menu has an icon.
          let icon = (!desktop()).then(|| Icon::Mana("Clock".to_owned()));
@@ -1563,6 +1749,8 @@ impl Plugin for MessageLogger {
       Ok(())
    }
 
+   /// Gateway events before Phoenix reads them. `Verdict::Drop` is what keeps a
+   /// deleted message on screen.
    fn rewrite(tag: Hook, payload: &Payload) -> exports::sunbird::plugin::rewrite_handler::Verdict {
       use exports::sunbird::plugin::rewrite_handler::Verdict;
       read_account();
@@ -1593,7 +1781,9 @@ impl Plugin for MessageLogger {
                   PLACEHOLDERS.with_borrow_mut(|placeholders| {
                      placeholders.insert(id);
                   });
-                  toast("Detected a silent delete; the original message is kept");
+                  if options.toast_silent_delete {
+                     toast("Detected a silent delete; the original message is kept");
+                  }
                   return Verdict::Drop;
                }
             }
@@ -1656,6 +1846,7 @@ impl Plugin for MessageLogger {
                .unwrap_or_default();
             let known = changes.len();
             if let Some(old) = &old
+               && options.keep_edits
                && old.content != content
             {
                changes.push(Change {
@@ -1686,17 +1877,24 @@ impl Plugin for MessageLogger {
                }));
                value.set("attachments", &attachments.to_json());
                let _ = set_raw_json(payload, &value.to_text());
-               changes.push(Change {
-                  text: removed
-                     .iter()
-                     .map(|attachment| attachment.filename.clone())
-                     .collect::<Vec<_>>()
-                     .join(", "),
-                  removed: true,
-                  at,
-               });
+               if options.keep_edits {
+                  changes.push(Change {
+                     text: removed
+                        .iter()
+                        .map(|attachment| attachment.filename.clone())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                     removed: true,
+                     at,
+                  });
+               }
             }
             let changed = changes.len() != known;
+            // With `keepEdits` off an edit adds no version, yet a saved row
+            // must still get the new text, or a later edit would record a
+            // version the message had long replaced.
+            let differs = old.as_ref().is_some_and(|entry| entry.content != content);
+            let stale = differs && old.as_ref().is_some_and(has_history);
             if changes.len() > CHANGES_LIMIT {
                changes.drain(..changes.len() - CHANGES_LIMIT);
             }
@@ -1728,8 +1926,11 @@ impl Plugin for MessageLogger {
             if changed {
                learn_dm(Some(channel), message.guild());
                history::changed(id);
-            } else if old.is_none() {
-               // The preceding version may only exist on disk after a restart.
+            } else if stale {
+               history::changed(id);
+            } else if old.is_none() || differs {
+               // The preceding version may only exist on disk after a restart,
+               // and its saved text is out of date once this edit lands.
                history::request(id);
             }
             Verdict::Keep
@@ -1797,6 +1998,8 @@ impl Plugin for MessageLogger {
       }
    }
 
+   /// What to draw at one of the decorations for message `id`, None for
+   /// nothing.
    fn render(tag: Hook, id: Snowflake) -> Option<Rendered> {
       bind(current_user());
       history::request(id);
@@ -1859,7 +2062,7 @@ impl Plugin for MessageLogger {
                let at = entry.deleted_at?;
                let (label, at, color) = match entry.silent_at {
                   Some(silent) => ("Silently deleted", silent, YELLOW),
-                  // Desktop shows a delete by its style alone, as Vencord does.
+                  // Red text marks the delete without a label.
                   None if DELETED_TEXT.with_borrow(Option::is_some) => return None,
                   None => ("Deleted", at, RED),
                };
@@ -1940,6 +2143,8 @@ impl Plugin for MessageLogger {
       })
    }
 
+   /// Fetched pages get kept deleted messages merged back in. A delete made by
+   /// this client is kept or, if the server refused it, taken back.
    async fn discord_rewrite_response(
       tag: Hook,
       request: DiscordRequest,
@@ -1998,7 +2203,7 @@ impl Plugin for MessageLogger {
                   .and_then(|path| path.split('/').nth(2))
                   .and_then(|text| text.parse::<u64>().ok())
             })?;
-            let kept = deleted_in(channel_id, &page, &query_pairs(&request)).await;
+            let kept = deleted_in(channel_id, &page, &request.query).await;
             if kept.is_empty() && !hidden {
                return None;
             }
@@ -2083,6 +2288,8 @@ impl Plugin for MessageLogger {
       }
    }
 
+   /// Work put off until the current call has returned, or to wait without
+   /// blocking it.
    async fn deferred(tag: Hook, id: u64) {
       if tag == Hook::Persist {
          history::flush().await;
@@ -2134,7 +2341,7 @@ impl Plugin for MessageLogger {
    async fn setting_changed(key: OptionsKey, settings: Options) {
       match key {
          OptionsKey::KeepAcrossRestarts => history::enabled(settings.keep_across_restarts),
-         OptionsKey::DaysToKeep => history::prune(),
+         OptionsKey::DaysToKeep | OptionsKey::ArchiveOld => history::age_setting_changed(),
          OptionsKey::CollapseDeleted => refold(),
          OptionsKey::DeleteStyle
          | OptionsKey::KeepEdits
@@ -2149,8 +2356,12 @@ impl Plugin for MessageLogger {
    }
 
    async fn setting_pressed(key: String) {
-      if key == "clearSaved" {
-         clear_saved();
+      match key.as_str() {
+         "openLogs" => viewer::open().await,
+         "clearSaved" => clear_saved(),
+         "exportSaved" if desktop() => history::export(),
+         "exportSaved" => toast("Exporting works on desktop only"),
+         _ => {},
       }
    }
 
@@ -2202,6 +2413,8 @@ impl Plugin for MessageLogger {
       match (tag, event) {
          (Hook::HistoryTabs, UiEvent::Input(at)) => pick_version(&at),
          (Hook::HistoryTabs, UiEvent::Dismissed) => DIALOG.set(None),
+         (Hook::Logs, UiEvent::Dismissed) => viewer::close(),
+         (Hook::LogsMore, UiEvent::Press) => viewer::more().await,
          _ => {},
       }
    }
@@ -2252,8 +2465,7 @@ fn logged_in(chat: Option<u64>) -> Vec<u64> {
    })
 }
 
-/// Reads each person's DM channel from Discord's cache.
-/// Reads whose DM `channel` is when it was opened after the last read.
+/// Reads the DM channels again if `channel` is a DM opened since the last read.
 fn learn_dm(channel: Option<u64>, guild: Option<u64>) {
    if guild.is_none()
       && channel.is_some_and(|channel| DMS.with_borrow(|dms| dms.values().all(|dm| *dm != channel)))
@@ -2262,7 +2474,9 @@ fn learn_dm(channel: Option<u64>, guild: Option<u64>) {
    }
 }
 
+/// Reads each person's DM channel from Discord's cache.
 async fn learn_dms() {
+   /// Every one-to-one DM channel with its recipients.
    const DMS_SQL: &str = "SELECT json_extract(CAST(v AS TEXT), '$.id'), json_extract(CAST(v AS \
                           TEXT), '$.recipient_ids') FROM channels WHERE json_extract(CAST(v AS \
                           TEXT), '$.type') = 1";
@@ -2284,6 +2498,7 @@ async fn learn_dms() {
    DMS.set(found);
 }
 
+/// Everything mentioned in the earlier versions.
 fn history_mentions(entry: &Entry) -> HashSet<markup::Mention> {
    entry
       .changes
@@ -2293,6 +2508,7 @@ fn history_mentions(entry: &Entry) -> HashSet<markup::Mention> {
       .collect()
 }
 
+/// A cell's text, None if empty or not text.
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
@@ -2302,6 +2518,7 @@ fn cell_text(cell: Option<&Cell>) -> Option<String> {
    .filter(|text| !text.is_empty())
 }
 
+/// Runs a read of Discord's cache. A failure is logged and reads as no rows.
 async fn rows(query: String, args: Vec<String>) -> Vec<Vec<Cell>> {
    match sql(query, args).await {
       Ok(rows) => rows.rows,
@@ -2489,142 +2706,30 @@ async fn resolve_names(id: u64) {
    history_changed(id);
 }
 
+/// Declares the settings page: the [`Options`] fields, then the buttons.
 fn define_settings() {
-   let options = Options::load();
-   let _ = options;
-   sunbird::plugin::settings::define(&[
-      Spec {
-         key:         "deleteStyle".to_owned(),
-         title:       "Delete style".to_owned(),
-         description: Some("The style of deleted messages".to_owned()),
-         kind:        Kind::Select(Select {
-            options: DeleteStyle::choices(),
-            default: DeleteStyle::Text.as_str().to_owned(),
-         }),
-      },
-      Spec {
-         key:         "keepDeleted".to_owned(),
-         title:       "Keep deleted messages".to_owned(),
-         description: Some("Keep deleted messages, in red".to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default: true,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "collapseDeleted".to_owned(),
-         title:       "Collapse deleted messages".to_owned(),
-         description: Some(
-            "Fold deleted messages into one row, like blocked ones. Desktop only".to_owned(),
-         ),
-         kind:        Kind::Switch(SwitchSpec {
-            default: false,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "keepEdits".to_owned(),
-         title:       "Keep edit history".to_owned(),
-         description: Some("Show earlier versions under edited messages".to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default: true,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "keepAttachments".to_owned(),
-         title:       "Keep removed attachments".to_owned(),
-         description: Some("Leave attachments an edit took off the message in place".to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default: true,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "inlineEdits".to_owned(),
-         title:       "Show edits in chat".to_owned(),
-         description: Some(
-            "Show earlier versions with the message. Clicking \"(edited)\" shows them either way"
-               .to_owned(),
-         ),
-         kind:        Kind::Switch(SwitchSpec {
-            default: true,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "ignoreBots".to_owned(),
-         title:       "Ignore bots".to_owned(),
-         description: Some("Skip messages sent by bots".to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default: true,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "ignoreSelf".to_owned(),
-         title:       "Ignore my messages".to_owned(),
-         description: Some("Skip edits and deletes of messages you sent".to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default: false,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "ignoreUsers".to_owned(),
-         title:       "Ignored users".to_owned(),
-         description: Some("User IDs separated by commas or spaces".to_owned()),
-         kind:        Kind::Text(String::new()),
-      },
-      Spec {
-         key:         "ignoreChannels".to_owned(),
-         title:       "Ignored channels".to_owned(),
-         description: Some("Channel IDs separated by commas or spaces".to_owned()),
-         kind:        Kind::Text(String::new()),
-      },
-      Spec {
-         key:         "ignoreGuilds".to_owned(),
-         title:       "Ignored servers".to_owned(),
-         description: Some("Server IDs separated by commas or spaces".to_owned()),
-         kind:        Kind::Text(String::new()),
-      },
-      Spec {
-         key:         "keepAcrossRestarts".to_owned(),
-         title:       "Keep history across restarts".to_owned(),
-         description: Some(
-            "Save deleted messages and edit history on this device. Turning it off erases what \
-             was saved"
-               .to_owned(),
-         ),
-         kind:        Kind::Switch(SwitchSpec {
-            default: false,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "blockSilent".to_owned(),
-         title:       "Block silent deletes".to_owned(),
-         description: Some(
-            "When someone hides a message by replacing it with a placeholder, keep the original \
-             and mark it silently deleted"
-               .to_owned(),
-         ),
-         kind:        Kind::Switch(SwitchSpec {
-            default: true,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "daysToKeep".to_owned(),
-         title:       "Days to keep saved history".to_owned(),
-         description: Some("0 keeps saved history until you clear it".to_owned()),
-         kind:        Kind::Number(30.0),
-      },
-      Spec {
-         key:         "clearSaved".to_owned(),
-         title:       "Clear saved history".to_owned(),
-         description: None,
-         kind:        Kind::Button(None),
-      },
-   ]);
+   let mut specs = Vec::from(Options::specs());
+   specs.push(button(
+      "openLogs",
+      "Open message logs",
+      Some("Browse deleted and edited messages, newest first"),
+   ));
+   specs.push(button(
+      "exportSaved",
+      "Export history",
+      Some("Write all saved history to Sunbird's exports folder and open it. Desktop only"),
+   ));
+   specs.push(button("clearSaved", "Clear saved history", None));
+   sunbird::plugin::settings::define(&specs);
+}
+
+/// A settings row that is pressed rather than saved, which the `Settings`
+/// derive cannot declare.
+fn button(key: &str, title: &str, description: Option<&str>) -> Spec {
+   Spec {
+      key:         key.to_owned(),
+      title:       title.to_owned(),
+      description: description.map(str::to_owned),
+      kind:        Kind::Button(None),
+   }
 }

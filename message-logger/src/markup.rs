@@ -3,18 +3,26 @@
 //! markers. Decorations draw one run of text, so this is the closest an earlier
 //! version gets to the message it was.
 
+use super::dates::civil;
+
 /// What a mention in a message points at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Mention {
+   /// `<@id>`.
    User(u64),
+   /// `<#id>`.
    Channel(u64),
+   /// `<@&id>`.
    Role(u64),
 }
 
 /// Names for mentions, `None` while one is not known.
 pub trait Names {
+   /// A user's name here.
    fn user(&self, id: u64) -> Option<&str>;
+   /// A channel's name, without `#`.
    fn channel(&self, id: u64) -> Option<&str>;
+   /// A role's name.
    fn role(&self, id: u64) -> Option<&str>;
 }
 
@@ -100,8 +108,11 @@ fn prose(text: &str, names: &impl Names, now: u64, out: &mut String) {
    inline(&lines, names, now, out);
 }
 
+/// Inline markers, the two-character ones first so they win.
 const MARKS: [&str; 6] = ["**", "__", "~~", "||", "*", "_"];
 
+/// Writes `text` without its inline formatting, recursing into what a mark
+/// wraps.
 fn inline(text: &str, names: &impl Names, now: u64, out: &mut String) {
    // Where a search for each mark's closing last failed. One that fails finds
    // nothing from any later start either, so unmatched marks never rescan the
@@ -169,6 +180,7 @@ fn inline(text: &str, names: &impl Names, now: u64, out: &mut String) {
    }
 }
 
+/// Whether a byte is part of a word to Discord's parser.
 const fn word(b: u8) -> bool {
    b.is_ascii_alphanumeric() || b == b'_'
 }
@@ -235,16 +247,24 @@ fn masked_link(text: &str) -> Option<(&str, usize)> {
    Some((label, close + 2 + end + 1))
 }
 
+/// A `<...>` form Discord draws as something else.
 enum Token<'a> {
+   /// A user, channel or role.
    Mention(Mention),
+   /// A custom emoji's name.
    Emoji(&'a str),
+   /// Unix seconds and the style letter.
    Time(i64, u8),
+   /// A slash command's name.
    Command(&'a str),
+   /// The label of an `<id:...>` server guide link.
    Text(&'static str),
+   /// A URL in angle brackets.
    Link(&'a str),
 }
 
 impl Token<'_> {
+   /// Writes what Discord would show.
    fn write(&self, names: &impl Names, now: u64, out: &mut String) {
       match *self {
          Self::Mention(Mention::User(id)) => {
@@ -279,6 +299,7 @@ impl Token<'_> {
    }
 }
 
+/// `text` as an ID, digits only.
 fn snowflake(text: &str) -> Option<u64> {
    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
       return None;
@@ -342,6 +363,7 @@ fn token(text: &str) -> Option<(usize, Token<'_>)> {
    Some((len, token))
 }
 
+/// Month names, January first.
 const MONTHS: [&str; 12] = [
    "January",
    "February",
@@ -357,6 +379,7 @@ const MONTHS: [&str; 12] = [
    "December",
 ];
 
+/// Weekday names from Thursday, the weekday of 1970-01-01.
 const DAYS: [&str; 7] = [
    "Thursday",
    "Friday",
@@ -367,26 +390,9 @@ const DAYS: [&str; 7] = [
    "Wednesday",
 ];
 
-/// Year, month (1 to 12) and day of `days` since 1970-01-01, after Howard
-/// Hinnant's `civil_from_days`.
-const fn civil(days: i64) -> (i64, usize, i64) {
-   let z = days + 719_468;
-   let era = z.div_euclid(146_097);
-   let doe = z.rem_euclid(146_097);
-   let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-   let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-   let mp = (5 * doy + 2) / 153;
-   let day = doy - (153 * mp + 2) / 5 + 1;
-   let month = if mp < 10 { mp + 3 } else { mp - 9 };
-   (
-      yoe + era * 400 + if month <= 2 { 1 } else { 0 },
-      month as usize,
-      day,
-   )
-}
-
-/// A `<t:secs:style>` timestamp in Discord's English formats. Plugins cannot
-/// read the local time zone, so dates and times are UTC and say so.
+/// A `<t:secs:style>` timestamp in Discord's English formats. This module also
+/// builds for the host and has no local time zone, so it uses UTC, and styles
+/// that show a time say so.
 fn timestamp(secs: i64, style: u8, now: u64) -> String {
    if style == b'R' {
       return relative(secs, now);
@@ -394,7 +400,7 @@ fn timestamp(secs: i64, style: u8, now: u64) -> String {
    let days = secs.div_euclid(86_400);
    let of_day = secs.rem_euclid(86_400);
    let (year, month, day) = civil(days);
-   let month_name = MONTHS[month - 1];
+   let month_name = MONTHS[month as usize - 1];
    let weekday = DAYS[days.rem_euclid(7) as usize];
    let (hour, minute, second) = (of_day / 3600, of_day / 60 % 60, of_day % 60);
    match style {
@@ -407,6 +413,7 @@ fn timestamp(secs: i64, style: u8, now: u64) -> String {
    }
 }
 
+/// "in 2 days" or "1 hour ago", in the largest whole unit, months as 30 days.
 fn relative(secs: i64, now: u64) -> String {
    let now = i64::try_from(now / 1000).unwrap_or(i64::MAX);
    let delta = secs.saturating_sub(now);
