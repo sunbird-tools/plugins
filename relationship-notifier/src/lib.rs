@@ -658,17 +658,46 @@ fn string_id_value(row: &Value, key: &str) -> Option<String> {
    snowflake_str(&row.get(key)?)
 }
 
-async fn current(kind: Kind) -> Option<HashSet<String>> {
-   let list = current_list(kind);
-   let response = sunbird::plugin::discord::get(list.path.to_owned())
-      .await
-      .ok()?;
+async fn api_list(path: &str) -> Option<Value> {
+   let response = sunbird::plugin::discord::get(path.to_owned()).await.ok()?;
    if !(200..300).contains(&response.status) {
       return None;
    }
-   let body = Value::parse(&response.body)
-      .filter(|body| body.kind() == sunbird::plugin::json::Kind::Array)?;
+   Value::parse(&response.body).filter(|body| body.kind() == sunbird::plugin::json::Kind::Array)
+}
+
+async fn current(kind: Kind) -> Option<HashSet<String>> {
+   let list = current_list(kind);
+   let body = api_list(list.path).await?;
    Some((list.ids)(&body).into_iter().collect())
+}
+
+/// Takes your servers from the API instead of the cache file, which can miss
+/// one with its name: macOS and Linux read only what Discord has checkpointed,
+/// and a server joined since then would only be named by its id when you are
+/// removed from it.
+async fn load_servers() {
+   let Some(rows) = api_list(current_list(Kind::Server).path).await else {
+      return;
+   };
+   STATE.with_borrow_mut(|state| {
+      state.servers.clear();
+      for row in rows.items() {
+         let Some(id) = string_id_value(&row, "id") else {
+            continue;
+         };
+         let icon = row.get("icon").and_then(|value| value.text());
+         if let Some(url) = picture_url("server", &id, icon.as_deref()) {
+            state.pictures.insert(format!("server:{id}"), url);
+         }
+         let name = row
+            .get("name")
+            .and_then(|value| value.text())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| format!("server {id}"));
+         state.servers.insert(id, name);
+      }
+   });
 }
 
 async fn check_offline(previous: &Snapshot) {
@@ -799,6 +828,7 @@ async fn refresh(check: bool) -> Result<(), String> {
       });
    }
    load_cache().await?;
+   load_servers().await;
    if check && let Some(me) = me {
       let seen = STATE.with_borrow(|state| state.checked.contains(&me));
       let previous = STATE.with_borrow(|state| state.previous.get(&me).cloned().unwrap_or(None));
@@ -823,7 +853,7 @@ struct RelationshipNotifier;
    tags: Hook,
    grants: [gateway, discord_read, discord_write],
    description: "Notifies you when you lose a friend, a friend request, a server or a group",
-   version: "1.1.0",
+   version: "1.1.1",
    author: "acasamit",
    min_sunbird: "0.6.3",
 )]
