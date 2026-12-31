@@ -5,6 +5,7 @@ members  = [
   "keyword-notify",
   "mention-avatars",
   "message-logger",
+  "notification-volume",
   "permissions-viewer",
   "platform-indicators",
   "relationship-notifier",
