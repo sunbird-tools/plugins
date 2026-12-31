@@ -2,6 +2,7 @@
 members  = [
   "fakenitro",
   "gif-provider-switcher",
+  "hdr-stream-fix",
   "keyword-notify",
   "mention-avatars",
   "message-logger",
@@ -16,6 +17,7 @@ members  = [
 ]
 # Native libraries for Discord's own process, built for desktop targets on their own.
 exclude  = [
+  "hdr-stream-fix/native",
   "mention-avatars/native",
   "shader-background/native",
   "show-all-message-buttons/native",
